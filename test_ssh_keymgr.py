@@ -4,8 +4,6 @@
 from __future__ import annotations
 
 import contextlib
-import importlib.machinery
-import importlib.util
 import io
 import json
 import os
@@ -16,19 +14,9 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from ssh_keymgr import cli as ssh_keymgr
+
 SCRIPT_PATH = Path(__file__).resolve().parent / "ssh-keymgr"
-
-
-def load_module():
-    loader = importlib.machinery.SourceFileLoader("ssh_keymgr", str(SCRIPT_PATH))
-    spec = importlib.util.spec_from_loader(loader.name, loader)
-    assert spec is not None
-    mod = importlib.util.module_from_spec(spec)
-    loader.exec_module(mod)
-    return mod
-
-
-ssh_keymgr = load_module()
 
 
 class TestSSHKeyMgr(unittest.TestCase):
