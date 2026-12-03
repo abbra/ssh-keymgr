@@ -358,11 +358,220 @@ def inspect_key_file(key_path: Path) -> dict[str, Any]:
     }
 
 
-def read_public_key(private_key_path: Path) -> str:
-    pub_path = Path(f"{private_key_path}.pub")
+def read_public_key(key_path: Path) -> str:
+    if str(key_path).endswith(".pub") and key_path.exists():
+        return key_path.read_text(encoding="utf-8").strip()
+    pub_path = Path(f"{key_path}.pub")
     if pub_path.exists():
         return pub_path.read_text(encoding="utf-8").strip()
     raise KeyMgrError(f"Public key file not found: {pub_path}")
+
+
+def _escape_auth_opt_value(value: str) -> str:
+    """Escape backslashes and double quotes for OpenSSH authorized_keys option values."""
+    return value.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def format_authorized_key_line(pubkey: str, restriction: dict[str, Any] | None) -> str:
+    """Prepend OpenSSH authorized_keys options (restrict, from, command, extra) to a public key."""
+    if not restriction:
+        return pubkey.strip()
+    opts: list[str] = []
+    if restriction.get("restrict"):
+        opts.append("restrict")
+    if restriction.get("from"):
+        opts.append(f'from="{_escape_auth_opt_value(restriction["from"])}"')
+    if restriction.get("command"):
+        opts.append(f'command="{_escape_auth_opt_value(restriction["command"])}"')
+    for extra in restriction.get("options", []):
+        if extra and extra not in opts:
+            opts.append(extra)
+    if not opts:
+        return pubkey.strip()
+    return f"{','.join(opts)} {pubkey.strip()}"
+
+
+def get_key_restriction(res: dict[str, Any], key_name: str) -> dict[str, Any] | None:
+    """Return the effective authorized_keys restriction for `key_name` on `res`."""
+    restrictions = res.get("key_restrictions") or {}
+    if key_name in restrictions:
+        return restrictions[key_name]
+    if "*" in restrictions:
+        return restrictions["*"]
+    return None
+
+
+def build_restriction_from_args(args: argparse.Namespace) -> dict[str, Any] | None:
+    """Build a restriction dict from CLI flags, or None if no restriction flags were given."""
+    forced_cmd = getattr(args, "forced_command", None)
+    from_hosts = getattr(args, "from_hosts", None)
+    auth_opts = getattr(args, "auth_options", None) or []
+    restrict_flag = getattr(args, "restrict", None)
+
+    if forced_cmd is None and from_hosts is None and not auth_opts and restrict_flag is None:
+        return None
+
+    # Default `restrict` to True when --forced-command is specified unless --no-restrict was passed
+    if restrict_flag is None:
+        restrict_val = bool(forced_cmd)
+    else:
+        restrict_val = bool(restrict_flag)
+
+    rec: dict[str, Any] = {
+        "restrict": restrict_val,
+        "command": validate_config_value("forced-command", forced_cmd) if forced_cmd else None,
+        "from": validate_config_value("from-hosts", from_hosts) if from_hosts else None,
+        "options": [validate_config_value("auth-option", o) for o in auth_opts],
+    }
+    return rec
+
+
+# ---------------------------------------------------------------------------
+# PKCS#11 Smartcard / Token Helpers
+# ---------------------------------------------------------------------------
+
+DEFAULT_PKCS11_PROVIDERS: tuple[str, ...] = (
+    "/usr/lib64/pkcs11/opensc-pkcs11.so",
+    "/usr/lib64/opensc-pkcs11.so",
+    "/usr/lib/x86_64-linux-gnu/opensc-pkcs11.so",
+    "/usr/lib64/pkcs11/p11-kit-proxy.so",
+    "/usr/lib64/pkcs11/libkryoptic_pkcs11.so",
+)
+
+PKCS11_KEYGEN_TYPE_MAP: dict[str, tuple[str, str]] = {
+    "ed25519": ("EC:edwards25519", "ed25519"),
+    "ecdsa-256": ("EC:prime256v1", "ed25519"),
+    "ecdsa-384": ("EC:secp384r1", "ed25519"),
+    "rsa-3072": ("rsa:3072", "rsa-legacy"),
+    "rsa-4096": ("rsa:4096", "rsa-legacy"),
+}
+
+
+def resolve_pkcs11_provider(explicit: str | None = None) -> Path:
+    """Resolve and validate a PKCS#11 provider shared library path."""
+    candidate = explicit or os.environ.get("SSH_KEYMGR_PKCS11_PROVIDER")
+    if candidate:
+        p = Path(candidate).expanduser().resolve()
+        if not p.is_file():
+            raise KeyMgrError(f"PKCS#11 provider library not found: {p}")
+        return p
+    for default_path in DEFAULT_PKCS11_PROVIDERS:
+        p = Path(default_path)
+        if p.is_file():
+            return p.resolve()
+    raise KeyMgrError(
+        "No PKCS#11 provider library found. Specify --provider /path/to/module.so "
+        "or set SSH_KEYMGR_PKCS11_PROVIDER."
+    )
+
+
+def enumerate_pkcs11_keys(provider: Path) -> list[dict[str, Any]]:
+    """Enumerate SSH-compatible public keys exposed by a PKCS#11 provider via `ssh-keygen -D`."""
+    proc = run_cmd(["ssh-keygen", "-D", str(provider)], capture=True, check=False)
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()
+        raise KeyMgrError(f"Failed to enumerate PKCS#11 keys from {provider}: {detail}")
+
+    results: list[dict[str, Any]] = []
+    for idx, raw_line in enumerate(proc.stdout.splitlines(), start=1):
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split(None, 2)
+        if len(parts) < 2:
+            continue
+        algo, blob = parts[0], parts[1]
+        comment = parts[2] if len(parts) > 2 else ""
+
+        # Extract optional PKCS#11 URI and label from comment
+        uri = ""
+        label = comment
+        m_uri = re.search(r"(pkcs11:\S+)", comment)
+        if m_uri:
+            uri = m_uri.group(1)
+            label = comment[: m_uri.start()].strip()
+
+        # Inspect fingerprint & bit length via ssh-keygen -l -f -
+        fp_proc = run_cmd(
+            ["ssh-keygen", "-l", "-E", "sha256", "-f", "-"],
+            capture=True,
+            check=False,
+            input_text=line + "\n",
+        )
+        bits: int | None = None
+        fingerprint = ""
+        key_type = algo.upper()
+        if fp_proc.returncode == 0 and fp_proc.stdout.strip():
+            m = re.match(r"^(\d+)\s+(\S+)\s+(.*?)\s+\(([^)]+)\)$", fp_proc.stdout.strip().splitlines()[0])
+            if m:
+                bits = int(m.group(1))
+                fingerprint = m.group(2)
+                key_type = m.group(4).upper()
+
+        results.append({
+            "index": idx,
+            "algo": algo,
+            "key_type": key_type,
+            "bits": bits,
+            "fingerprint": fingerprint,
+            "label": label,
+            "uri": uri,
+            "comment": comment,
+            "pubkey": line,
+            "provider": str(provider),
+        })
+    return results
+
+
+def select_pkcs11_key(
+    keys: list[dict[str, Any]],
+    *,
+    index: int | None = None,
+    match: str | None = None,
+) -> dict[str, Any]:
+    """Select one key from `enumerate_pkcs11_keys()` by 1-based index or substring match."""
+    if not keys:
+        raise KeyMgrError("No SSH-compatible public keys found on the PKCS#11 token.")
+    if index is not None:
+        for k in keys:
+            if k["index"] == index:
+                return k
+        raise KeyMgrError(f"PKCS#11 key index {index} out of range (1..{len(keys)}).")
+    if match:
+        needle = match.lower()
+        matched = [
+            k for k in keys
+            if needle in k["pubkey"].lower()
+            or needle in k["fingerprint"].lower()
+            or needle in k["label"].lower()
+            or needle in k["uri"].lower()
+        ]
+        if len(matched) == 1:
+            return matched[0]
+        if not matched:
+            raise KeyMgrError(f"No PKCS#11 key matched {match!r}. Run 'pkcs11-list' to inspect token keys.")
+        raise KeyMgrError(
+            f"Multiple PKCS#11 keys matched {match!r} ({len(matched)} matches). "
+            "Use --index N or a more specific --match."
+        )
+    if len(keys) == 1:
+        return keys[0]
+    raise KeyMgrError(
+        f"Token exposes {len(keys)} keys; specify --index N or --match <label|fingerprint|algo>. "
+        "Run 'pkcs11-list' to view them."
+    )
+
+
+def infer_profile_from_algo(algo: str) -> str:
+    if algo == "ssh-ed25519":
+        return "ed25519"
+    if algo == "sk-ssh-ed25519@openssh.com":
+        return "ed25519-sk"
+    if algo == "ssh-mldsa44-ed25519":
+        return "pq-hybrid"
+    if algo == "ssh-rsa":
+        return "rsa-legacy"
+    return "ed25519"
 
 
 def inspect_cert_file(cert_path: Path) -> dict[str, Any]:
@@ -802,6 +1011,7 @@ class KeyManager:
             # so OpenSSH automatically prefers it as soon as the remote accepts
             # it, while active (old) key remains as a seamless fallback.
             uses_pq_hybrid = False
+            pkcs11_providers: list[str] = []
             for kname in res.get("key_names", []):
                 kobj = keys_map.get(kname)
                 if not kobj:
@@ -814,6 +1024,10 @@ class KeyManager:
                     or (pending and pending.get("profile") == "pq-hybrid")
                 ):
                     uses_pq_hybrid = True
+                for slot_rec in (pending, active):
+                    if slot_rec and slot_rec.get("storage") == "pkcs11" and slot_rec.get("provider"):
+                        if slot_rec["provider"] not in pkcs11_providers:
+                            pkcs11_providers.append(slot_rec["provider"])
                 if pending:
                     lines.append(
                         f"    # Rotation in progress for key '{kname}': new key tried first, old key as fallback"
@@ -826,6 +1040,8 @@ class KeyManager:
                     if active.get("cert", {}).get("cert_path"):
                         lines.append(f"    CertificateFile {active['cert']['cert_path']}")
 
+            for prov in pkcs11_providers:
+                lines.append(f"    PKCS11Provider {prov}")
             if uses_pq_hybrid:
                 lines.append("    PubkeyAcceptedAlgorithms +ssh-mldsa44-ed25519,ssh-mldsa44-ed25519-cert")
 
@@ -1169,6 +1385,22 @@ class KeyManager:
             if "extra_config" not in changed:
                 changed.append("extra_config")
 
+        res["updated_at"] = utc_now_iso()
+        restriction = build_restriction_from_args(args)
+        scope_key = getattr(args, "restrict_key", None)
+        if getattr(args, "clear_restrictions", False):
+            if scope_key:
+                (res.get("key_restrictions") or {}).pop(scope_key, None)
+            else:
+                res["key_restrictions"] = {}
+            changed.append("key_restrictions")
+        elif restriction is not None:
+            if scope_key and scope_key not in res.get("key_names", []):
+                raise KeyMgrError(f"Key '{scope_key}' is not attached to resource '{rname}'.")
+            target_scope = scope_key or "*"
+            res.setdefault("key_restrictions", {})[target_scope] = restriction
+            changed.append("key_restrictions")
+
         if not changed:
             raise KeyMgrError("No properties specified to update. Run 'ssh-keymgr update --help' for options.")
 
@@ -1188,7 +1420,8 @@ class KeyManager:
                         f"Attached key '{kname}' (profile '{kprof}') is not supported by preset '{preset.name}'."
                     )
 
-        res["updated_at"] = utc_now_iso()
+        if res.get("updated_at") is None:
+            res["updated_at"] = utc_now_iso()
         self.save_inventory(data)
         self.write_ssh_config(data)
         print(f"Updated resource '{rname}' ({', '.join(changed)}) and regenerated {self.ssh_config_path}.")
@@ -1259,7 +1492,8 @@ class KeyManager:
                 newly_added.append(kname)
 
         res["key_names"] = attached
-        res["updated_at"] = utc_now_iso()
+        if res.get("updated_at") is None:
+            res["updated_at"] = utc_now_iso()
         self.save_inventory(data)
         self.write_ssh_config(data)
         if newly_added:
@@ -1286,7 +1520,8 @@ class KeyManager:
 
         attached.remove(kname)
         res["key_names"] = attached
-        res["updated_at"] = utc_now_iso()
+        if res.get("updated_at") is None:
+            res["updated_at"] = utc_now_iso()
         self.save_inventory(data)
         self.write_ssh_config(data)
         print(f"Detached key '{kname}' from '{rname}'. Remaining keys: {', '.join(attached) or '(none)'}.")
@@ -1359,6 +1594,14 @@ class KeyManager:
             }
             key_names.append(name)
 
+        key_restrictions: dict[str, Any] = {}
+        restriction = build_restriction_from_args(args)
+        if restriction is not None:
+            scope_key = getattr(args, "restrict_key", None)
+            if scope_key and scope_key not in key_names:
+                raise KeyMgrError(f"Key '{scope_key}' is not attached to resource '{name}'.")
+            key_restrictions[scope_key or "*"] = restriction
+
         data["resources"][name] = {
             "name": name,
             "preset": preset.name if preset else None,
@@ -1371,6 +1614,7 @@ class KeyManager:
             "verify_cmd": args.verify_cmd,
             "extra_config": extra_cfg,
             "key_names": key_names,
+            "key_restrictions": key_restrictions,
             "created_at": now,
             "updated_at": now,
         }
@@ -1378,7 +1622,10 @@ class KeyManager:
         self.write_ssh_config(data)
 
         if created_key_rec:
-            pub = read_public_key(Path(created_key_rec["path"]))
+            pub = format_authorized_key_line(
+                read_public_key(Path(created_key_rec["path"])),
+                get_key_restriction(data["resources"][name], name),
+            )
             print(f"\nAdded resource '{name}' (fingerprint: {created_key_rec['fingerprint']}).")
             print(f"Updated SSH config: {self.ssh_config_path}")
             if preset:
@@ -1518,13 +1765,23 @@ class KeyManager:
             return findings
 
         key_path = Path(active["path"])
-        info = inspect_key_file(key_path)
-        if not info["exists"]:
-            findings.append(("ERROR", f"Key '{kobj['name']}' file missing: {key_path}"))
-            return findings
-
-        if info["mode"] & 0o077:
-            findings.append(("ERROR", f"Insecure permissions {oct(info['mode'])} on {key_path} (expected 0o600)."))
+        is_pkcs11 = active.get("storage") == "pkcs11"
+        if is_pkcs11:
+            if not key_path.exists():
+                findings.append(("ERROR", f"PKCS#11 public key file missing for '{kobj['name']}': {key_path}"))
+                return findings
+            prov = active.get("provider")
+            if prov and not Path(prov).is_file():
+                findings.append(("WARN", f"PKCS#11 provider library missing for '{kobj['name']}': {prov}"))
+            info = inspect_key_file(key_path)
+            info["unencrypted"] = False  # Private key is token/PIN-protected, not a local file
+        else:
+            info = inspect_key_file(key_path)
+            if not info["exists"]:
+                findings.append(("ERROR", f"Key '{kobj['name']}' file missing: {key_path}"))
+                return findings
+            if info["mode"] & 0o077:
+                findings.append(("ERROR", f"Insecure permissions {oct(info['mode'])} on {key_path} (expected 0o600)."))
 
         key_type = info["key_type"]
         bits = info["bits"] or 0
@@ -1623,6 +1880,14 @@ class KeyManager:
                     preset=preset,
                 )
             )
+            restr = get_key_restriction(res, kname)
+            if restr and restr.get("command") and not restr.get("restrict"):
+                opts_lower = {o.lower() for o in restr.get("options", [])}
+                if "no-port-forwarding" not in opts_lower:
+                    findings.append((
+                        "WARN",
+                        f"Key '{kname}' has forced command without 'restrict' or 'no-port-forwarding'.",
+                    ))
         return findings
 
     def cmd_audit(self, args: argparse.Namespace) -> int:
@@ -1673,8 +1938,137 @@ class KeyManager:
             print("Updated policy.")
         print(json.dumps(policy, indent=2))
 
+    def _save_pkcs11_key_record(
+        self,
+        kname: str,
+        selected: dict[str, Any],
+        version: int,
+        profile_name: str,
+    ) -> dict[str, Any]:
+        """Persist the exported PKCS#11 public key into keys/ and build a key record."""
+        ensure_private_dir(self.keys_dir)
+        stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d")
+        pub_path = self.keys_dir / f"{kname}_pkcs11_{stamp}_v{version}.pub"
+        atomic_write(pub_path, selected["pubkey"] + "\n", mode=0o644)
+        return {
+            "version": version,
+            "storage": "pkcs11",
+            "profile": profile_name,
+            "provider": selected["provider"],
+            "pkcs11_uri": selected.get("uri", ""),
+            "pkcs11_label": selected.get("label", ""),
+            "path": str(pub_path),
+            "pub_path": str(pub_path),
+            "fingerprint": selected.get("fingerprint", ""),
+            "key_type": selected.get("key_type", ""),
+            "bits": selected.get("bits"),
+            "created_at": utc_now_iso(),
+        }
+
+    def cmd_pkcs11_list(self, args: argparse.Namespace) -> None:
+        """Enumerate SSH-compatible public keys available on a PKCS#11 token."""
+        provider = resolve_pkcs11_provider(args.provider)
+        keys = enumerate_pkcs11_keys(provider)
+        if not keys:
+            print(f"No SSH-compatible keys found on PKCS#11 provider: {provider}")
+            return
+        print(f"PKCS#11 provider: {provider}\n")
+        header = f"{'#':<4} {'TYPE':<14} {'BITS':<6} {'FINGERPRINT':<52} {'LABEL / URI'}"
+        print(header)
+        print("-" * len(header))
+        for k in keys:
+            desc = k["label"] or k["uri"] or k["comment"]
+            bits_s = str(k["bits"]) if k["bits"] is not None else "-"
+            print(f"{k['index']:<4} {k['key_type']:<14} {bits_s:<6} {k['fingerprint']:<52} {desc}")
+
+    def cmd_pkcs11_import(self, args: argparse.Namespace) -> None:
+        """Import a public key from a PKCS#11 smartcard/token as a reusable named key."""
+        data = self.load_inventory()
+        kname = validate_resource_name(args.name)
+        if kname in data["keys"]:
+            raise KeyMgrError(f"Key {kname!r} already exists. Use 'rotate {kname} --pkcs11-provider ...' to upgrade it.")
+
+        provider = resolve_pkcs11_provider(args.provider)
+        token_keys = enumerate_pkcs11_keys(provider)
+        selected = select_pkcs11_key(token_keys, index=args.index, match=args.match)
+
+        profile_name = args.profile or infer_profile_from_algo(selected["algo"])
+        if profile_name not in PROFILES:
+            raise KeyMgrError(f"Unknown profile: {profile_name}")
+
+        key_rec = self._save_pkcs11_key_record(kname, selected, version=1, profile_name=profile_name)
+        now = utc_now_iso()
+        data["keys"][kname] = {
+            "name": kname,
+            "profile": profile_name,
+            "allow_no_passphrase": False,
+            "active_key": key_rec,
+            "pending_key": None,
+            "retired_keys": [],
+            "created_at": now,
+            "updated_at": now,
+        }
+        self.save_inventory(data)
+
+        print(f"Imported PKCS#11 key '{kname}' ({key_rec['key_type']}, {key_rec['fingerprint']}).")
+        print(f"  Provider: {provider}")
+        print(f"  Pubkey:   {key_rec['pub_path']}")
+        print(f"Attach to resources with: ssh-keymgr attach <resource> {kname}")
+
+    def cmd_pkcs11_keygen(self, args: argparse.Namespace) -> None:
+        """Generate a new keypair on a PKCS#11 token via pkcs11-tool and import it into ssh-keymgr."""
+        data = self.load_inventory()
+        kname = validate_resource_name(args.name)
+        if kname in data["keys"]:
+            raise KeyMgrError(f"Key {kname!r} already exists.")
+
+        provider = resolve_pkcs11_provider(args.provider)
+        p11_key_type, inferred_profile = PKCS11_KEYGEN_TYPE_MAP[args.key_type]
+        label = validate_config_value("label", args.label or kname)
+
+        cmd = [
+            "pkcs11-tool",
+            "--module", str(provider),
+            "--login",
+            "--keypairgen",
+            "--key-type", p11_key_type,
+            "--label", label,
+        ]
+        if args.slot is not None:
+            cmd.extend(["--slot", str(args.slot)])
+        if args.key_id:
+            cmd.extend(["--id", args.key_id])
+        if args.pin is not None:
+            cmd.extend(["--pin", args.pin])
+
+        print(f"Generating {args.key_type} keypair '{label}' on PKCS#11 token ({provider})...")
+        run_cmd(cmd, capture=args.pin is not None, check=True)
+
+        token_keys = enumerate_pkcs11_keys(provider)
+        selected = select_pkcs11_key(token_keys, match=label)
+        profile_name = args.profile or inferred_profile
+
+        key_rec = self._save_pkcs11_key_record(kname, selected, version=1, profile_name=profile_name)
+        now = utc_now_iso()
+        data["keys"][kname] = {
+            "name": kname,
+            "profile": profile_name,
+            "allow_no_passphrase": False,
+            "active_key": key_rec,
+            "pending_key": None,
+            "retired_keys": [],
+            "created_at": now,
+            "updated_at": now,
+        }
+        self.save_inventory(data)
+
+        print(f"Generated and registered PKCS#11 key '{kname}' ({key_rec['key_type']}, {key_rec['fingerprint']}).")
+        print(f"  Provider: {provider}")
+        print(f"  Pubkey:   {key_rec['pub_path']}")
+        print(f"Attach to resources with: ssh-keymgr attach <resource> {kname}")
+
     def cmd_rotate(self, args: argparse.Namespace) -> None:
-        """Phase 1: Generate a new key version and enable dual-key mode on all resources using it."""
+        """Phase 1: Generate a new key version (or select a PKCS#11 token key) and enable dual-key mode."""
         data = self.load_inventory()
         kname, affected_resources = self.resolve_key_target(data, args.name, args.key)
         kobj = data["keys"][kname]
@@ -1685,25 +2079,38 @@ class KeyManager:
                 f"Run 'verify' + 'finalize {kname}', or 'rollback {kname}' first."
             )
 
-        target_profile = args.profile or kobj.get("profile") or data["policy"]["default_profile"]
-        # Validate target_profile against presets of every resource using this key
-        for rname in affected_resources:
-            res = data["resources"][rname]
-            preset = resolve_preset(res.get("preset"), res.get("hostname"))
-            if preset and target_profile not in preset.supported_profiles:
-                raise KeyMgrError(
-                    f"Cannot rotate key '{kname}' to '{target_profile}': resource '{rname}' "
-                    f"(preset '{preset.name}') only supports {', '.join(preset.supported_profiles)}."
-                )
-
         next_ver = self.next_version(kobj)
-        new_key = self.generate_key(
-            kname,
-            target_profile,
-            version=next_ver,
-            kdf_rounds=int(data["policy"]["kdf_rounds"]),
-            no_passphrase=args.no_passphrase,
-        )
+        if args.pkcs11_provider:
+            provider = resolve_pkcs11_provider(args.pkcs11_provider)
+            token_keys = enumerate_pkcs11_keys(provider)
+            selected = select_pkcs11_key(token_keys, index=args.pkcs11_index, match=args.pkcs11_match)
+            target_profile = args.profile or infer_profile_from_algo(selected["algo"])
+            for rname in affected_resources:
+                res = data["resources"][rname]
+                preset = resolve_preset(res.get("preset"), res.get("hostname"))
+                if preset and target_profile not in preset.supported_profiles:
+                    raise KeyMgrError(
+                        f"Cannot rotate key '{kname}' to '{target_profile}': resource '{rname}' "
+                        f"(preset '{preset.name}') only supports {', '.join(preset.supported_profiles)}."
+                    )
+            new_key = self._save_pkcs11_key_record(kname, selected, version=next_ver, profile_name=target_profile)
+        else:
+            target_profile = args.profile or kobj.get("profile") or data["policy"]["default_profile"]
+            for rname in affected_resources:
+                res = data["resources"][rname]
+                preset = resolve_preset(res.get("preset"), res.get("hostname"))
+                if preset and target_profile not in preset.supported_profiles:
+                    raise KeyMgrError(
+                        f"Cannot rotate key '{kname}' to '{target_profile}': resource '{rname}' "
+                        f"(preset '{preset.name}') only supports {', '.join(preset.supported_profiles)}."
+                    )
+            new_key = self.generate_key(
+                kname,
+                target_profile,
+                version=next_ver,
+                kdf_rounds=int(data["policy"]["kdf_rounds"]),
+                no_passphrase=args.no_passphrase,
+            )
 
         now = utc_now_iso()
         kobj["profile"] = target_profile
@@ -1740,8 +2147,11 @@ class KeyManager:
         *,
         profile: str | None = None,
         batch_mode: bool = True,
+        pkcs11_provider: str | None = None,
     ) -> list[str]:
         cmd = ["ssh"]
+        if pkcs11_provider:
+            cmd.extend(["-I", pkcs11_provider])
         if identity_file:
             cmd.extend(["-i", identity_file, "-o", "IdentitiesOnly=yes"])
         else:
@@ -1822,14 +2232,21 @@ class KeyManager:
                 conn_identity = None
                 auth_desc = "default SSH authentication (agent/default keys)"
 
-            new_pub = read_public_key(Path(deploy_rec["path"]))
+            raw_pub = read_public_key(Path(deploy_rec["path"]))
+            auth_line = format_authorized_key_line(raw_pub, get_key_restriction(res, kname))
+            conn_provider = (
+                active.get("provider")
+                if (conn_identity and active and conn_identity == active["path"] and active.get("storage") == "pkcs11")
+                else None
+            )
             cmd = self._ssh_base_args(
                 res,
                 conn_identity,
                 batch_mode=not args.interactive,
+                pkcs11_provider=conn_provider,
             ) + [remote_script]
             print(f"Deploying {slot_label} public key '{kname}' to '{rname}' using {auth_desc}...")
-            run_cmd(cmd, capture=not args.interactive, check=True, input_text=new_pub + "\n")
+            run_cmd(cmd, capture=not args.interactive, check=True, input_text=auth_line + "\n")
             print(f"Deployed {slot_label} public key '{kname}' to '{rname}'. Existing authorized_keys remain untouched.")
 
             if args.verify:
@@ -1853,7 +2270,12 @@ class KeyManager:
             raise KeyMgrError(f"Key '{kname}' has no key file to verify.")
 
         verify_cmd = getattr(args, "verify_cmd", None) or res.get("verify_cmd")
-        cmd = self._ssh_base_args(res, key_rec["path"], profile=key_rec.get("profile"))
+        cmd = self._ssh_base_args(
+            res,
+            key_rec["path"],
+            profile=key_rec.get("profile"),
+            pkcs11_provider=key_rec.get("provider") if key_rec.get("storage") == "pkcs11" else None,
+        )
         if verify_cmd:
             cmd.extend(shlex.split(verify_cmd))
         else:
@@ -1907,9 +2329,10 @@ class KeyManager:
                 if res.get("deploy_method") != "ssh":
                     print(f"Skipping --remove-remote-old on manual resource '{rname}'.")
                     continue
+                old_line = format_authorized_key_line(old_pub, get_key_restriction(res, kname))
                 cmd = self._ssh_base_args(res, pending["path"]) + [remote_script]
                 print(f"Removing old public key from '{rname}' using the new key...")
-                run_cmd(cmd, capture=True, check=True, input_text=old_pub + "\n")
+                run_cmd(cmd, capture=True, check=True, input_text=old_line + "\n")
 
         if old_active:
             old_path = Path(old_active["path"])
@@ -1986,7 +2409,12 @@ class KeyManager:
         key_rec = kobj.get(slot)
         if not key_rec:
             raise KeyMgrError(f"Key '{kname}' has no {slot}.")
-        print(read_public_key(Path(key_rec["path"])))
+        raw_pub = read_public_key(Path(key_rec["path"]))
+        if not args.raw and args.name in data["resources"]:
+            restr = get_key_restriction(data["resources"][args.name], kname)
+            print(format_authorized_key_line(raw_pub, restr))
+        else:
+            print(raw_pub)
 
     def run_ssh_probe(
         self,
@@ -2341,7 +2769,7 @@ class KeyManager:
             key_rec = kobj.get(slot)
             if not key_rec:
                 raise KeyMgrError(f"Key '{kname}' has no {slot} to sign.")
-            pub_path = Path(f"{key_rec['path']}.pub")
+            pub_path = Path(key_rec.get("pub_path") or f"{key_rec['path']}.pub")
             if not pub_path.exists():
                 raise KeyMgrError(f"Public key file not found: {pub_path}")
             key_id = args.key_id or f"{kname}@{ca_name}-s{serial}"
@@ -2356,7 +2784,18 @@ class KeyManager:
         ]
         if ca.get("ca_type") == "host":
             cmd.append("-h")
-        for opt in (args.option or []):
+        cert_opts = list(args.option or [])
+        # Auto-propagate forced command / source-address restrictions when signing for a resource
+        if not args.pub_file and args.target and args.target in data["resources"] and kobj is not None:
+            restr = get_key_restriction(data["resources"][args.target], kobj["name"])
+            if restr:
+                if restr.get("command") and not any(o.startswith("force-command=") for o in cert_opts):
+                    cert_opts.append(f"force-command={restr['command']}")
+                if restr.get("from") and not any(o.startswith("source-address=") for o in cert_opts):
+                    cert_opts.append(f"source-address={restr['from']}")
+                if restr.get("restrict") and "clear" not in cert_opts:
+                    cert_opts.append("clear")
+        for opt in cert_opts:
             cmd.extend(["-O", validate_config_value("cert-option", opt)])
         cmd.append(str(pub_path))
 
@@ -2499,6 +2938,8 @@ FILE_VALUE_OPTIONS: frozenset[str] = frozenset({
     "--cert-file",
     "--krl",
     "--ssh-config",
+    "--provider",
+    "--pkcs11-provider",
 })
 
 BASH_COMPLETION_SCRIPT = r"""# bash completion for ssh-keymgr
@@ -2705,6 +3146,7 @@ def compute_completions(words: list[str], cword: int, default_base_dir: str) -> 
 COMMAND_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("Setup & Policy", ("install-config", "completion", "profiles", "presets", "policy")),
     ("Reusable Keys", ("key-add", "key-import", "key-list", "key-remove", "pubkey")),
+    ("PKCS#11 Smartcards / Tokens", ("pkcs11-list", "pkcs11-import", "pkcs11-keygen")),
     ("Resources", ("add", "import", "list", "update", "remove", "attach", "detach")),
     ("Deployment, Verification & Rotation", ("deploy", "verify", "rotate", "finalize", "rollback")),
     ("Inspection & Auditing", ("probe", "audit")),
@@ -2826,6 +3268,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_add.add_argument("--verify-cmd", help="Optional custom remote command for 'verify'.")
     p_add.add_argument("--extra-config", action="append", help="Extra SSH config directive (repeatable).")
+    p_add.add_argument("--forced-command", help="Restrict key(s) on this resource to a single forced command.")
+    p_add.add_argument("--from-hosts", help="Restrict key(s) to source CIDR/hostname pattern (authorized_keys from=).")
+    p_add.add_argument("--auth-option", dest="auth_options", action="append", help="Extra authorized_keys option (repeatable).")
+    add_rgrp = p_add.add_mutually_exclusive_group()
+    add_rgrp.add_argument("--restrict", dest="restrict", action="store_true", default=None, help="Add OpenSSH 'restrict' option (default when --forced-command is set).")
+    add_rgrp.add_argument("--no-restrict", dest="restrict", action="store_false", help="Do not automatically add 'restrict' with --forced-command.")
+    p_add.add_argument("--restrict-key", help="Scope command restriction to a specific attached key (default: all keys on resource).")
     p_add.add_argument("--no-passphrase", action="store_true", help="Generate without passphrase (not recommended).")
 
     # import
@@ -2864,6 +3313,14 @@ def build_parser() -> argparse.ArgumentParser:
     ec_grp.add_argument("--extra-config", action="append", help="Replace extra SSH config directives (repeatable).")
     ec_grp.add_argument("--clear-extra-config", action="store_true", help="Clear all extra SSH config directives.")
     p_upd.add_argument("--add-extra-config", action="append", help="Append extra SSH config directive (repeatable).")
+    p_upd.add_argument("--forced-command", help="Restrict key(s) on this resource to a single forced command.")
+    p_upd.add_argument("--from-hosts", help="Restrict key(s) to source CIDR/hostname pattern (authorized_keys from=).")
+    p_upd.add_argument("--auth-option", dest="auth_options", action="append", help="Extra authorized_keys option (repeatable).")
+    upd_rgrp = p_upd.add_mutually_exclusive_group()
+    upd_rgrp.add_argument("--restrict", dest="restrict", action="store_true", default=None, help="Add OpenSSH 'restrict' option (default when --forced-command is set).")
+    upd_rgrp.add_argument("--no-restrict", dest="restrict", action="store_false", help="Do not automatically add 'restrict' with --forced-command.")
+    p_upd.add_argument("--restrict-key", help="Scope command restriction to a specific attached key (default: all keys on resource).")
+    p_upd.add_argument("--clear-restrictions", action="store_true", help="Remove command/authorized_keys restrictions (for --restrict-key or all).")
 
     # remove
     p_rm = sub.add_parser("remove", aliases=("rm", "delete"), help="Delete a managed resource and remove its Host entry from SSH config.")
@@ -2890,6 +3347,35 @@ def build_parser() -> argparse.ArgumentParser:
     p_rot.add_argument("--key", help="Specific key name when rotating a multi-key resource.")
     p_rot.add_argument("--profile", choices=list(PROFILES), help="Upgrade to a specific profile.")
     p_rot.add_argument("--no-passphrase", action="store_true", help="Generate without passphrase (not recommended).")
+    p_rot.add_argument("--pkcs11-provider", help="Rotate to a key on a PKCS#11 token/smartcard (.so library).")
+    p_rot.add_argument("--pkcs11-index", type=int, help="1-based key index from 'pkcs11-list'.")
+    p_rot.add_argument("--pkcs11-match", help="Substring match on PKCS#11 key label, URI, or fingerprint.")
+
+    # PKCS#11 smartcard/token commands
+    p_p11l = sub.add_parser("pkcs11-list", help="List SSH-compatible public keys exposed by a PKCS#11 token.")
+    p_p11l.add_argument("--provider", help="Path to PKCS#11 shared library (.so) (or SSH_KEYMGR_PKCS11_PROVIDER).")
+
+    p_p11i = sub.add_parser("pkcs11-import", help="Import a public key from a PKCS#11 token as a reusable key.")
+    p_p11i.add_argument("name", help="Reusable key name.")
+    p_p11i.add_argument("--provider", help="Path to PKCS#11 shared library (.so).")
+    p_p11i.add_argument("--index", type=int, help="1-based key index from 'pkcs11-list'.")
+    p_p11i.add_argument("--match", help="Substring match on token key label, URI, or fingerprint.")
+    p_p11i.add_argument("--profile", choices=list(PROFILES), help="Override inferred key profile.")
+
+    p_p11g = sub.add_parser("pkcs11-keygen", help="Generate a new keypair on a PKCS#11 token and register it.")
+    p_p11g.add_argument("name", help="Reusable key name.")
+    p_p11g.add_argument("--provider", help="Path to PKCS#11 shared library (.so).")
+    p_p11g.add_argument(
+        "--key-type",
+        choices=tuple(PKCS11_KEYGEN_TYPE_MAP.keys()),
+        default="ed25519",
+        help="Key algorithm to generate on the token (default: ed25519).",
+    )
+    p_p11g.add_argument("--slot", type=int, help="PKCS#11 slot number.")
+    p_p11g.add_argument("--label", help="Token object label (defaults to key name).")
+    p_p11g.add_argument("--id", dest="key_id", help="Optional hex object ID (e.g. 01).")
+    p_p11g.add_argument("--pin", help="Token user PIN (omit to prompt interactively).")
+    p_p11g.add_argument("--profile", choices=list(PROFILES), help="Override inferred key profile.")
 
     # deploy
     p_dep = sub.add_parser(
@@ -2943,6 +3429,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pub = sub.add_parser("pubkey", help="Print the public key for a key or resource (pending if rotating, else active).")
     p_pub.add_argument("name", help="Key name or resource name.")
     p_pub.add_argument("--key", help="Specific key name when resource has multiple keys.")
+    p_pub.add_argument("--raw", action="store_true", help="Print bare public key without authorized_keys restrictions.")
     group = p_pub.add_mutually_exclusive_group()
     group.add_argument("--active", action="store_true", help="Always print the active public key.")
     group.add_argument("--pending", action="store_true", help="Always print the pending public key.")
@@ -3073,6 +3560,12 @@ def main(argv: list[str] | None = None) -> int:
             return mgr.cmd_audit(args)
         elif args.command == "rotate":
             mgr.cmd_rotate(args)
+        elif args.command == "pkcs11-list":
+            mgr.cmd_pkcs11_list(args)
+        elif args.command == "pkcs11-import":
+            mgr.cmd_pkcs11_import(args)
+        elif args.command == "pkcs11-keygen":
+            mgr.cmd_pkcs11_keygen(args)
         elif args.command == "deploy":
             mgr.cmd_deploy(args)
         elif args.command == "verify":
