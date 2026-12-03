@@ -1,0 +1,507 @@
+#!/usr/bin/env python3
+"""Automated test suite for ssh-keymgr (isolated in temporary directories)."""
+
+from __future__ import annotations
+
+import contextlib
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+import stat
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+SCRIPT_PATH = Path(__file__).resolve().parent / "ssh-keymgr"
+
+
+def load_module():
+    loader = importlib.machinery.SourceFileLoader("ssh_keymgr", str(SCRIPT_PATH))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+ssh_keymgr = load_module()
+
+
+class TestSSHKeyMgr(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.base_dir = Path(self.tmpdir.name) / "keymgr"
+
+    def tearDown(self) -> None:
+        self.tmpdir.cleanup()
+
+    def run_cli(self, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [str(SCRIPT_PATH), "--base-dir", str(self.base_dir), *args],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+
+    def test_add_list_audit_ed25519(self) -> None:
+        res = self.run_cli(
+            "add", "github-work",
+            "--hostname", "github.com",
+            "--user", "git",
+            "--deploy-method", "manual",
+            "--no-passphrase",
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("Added resource 'github-work'", res.stdout)
+        self.assertIn("ssh-ed25519", res.stdout)
+
+        # Permissions check
+        inv = json.loads((self.base_dir / "inventory.json").read_text(encoding="utf-8"))
+        key_path = Path(inv["keys"]["github-work"]["active_key"]["path"])
+        self.assertEqual(inv["resources"]["github-work"]["key_names"], ["github-work"])
+        self.assertEqual(stat.S_IMODE(key_path.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(self.base_dir.stat().st_mode), 0o700)
+
+        # SSH config check
+        ssh_cfg = (self.base_dir / "ssh_config").read_text(encoding="utf-8")
+        self.assertIn("Host github-work", ssh_cfg)
+        self.assertIn("HostName github.com", ssh_cfg)
+        self.assertIn("User git", ssh_cfg)
+        self.assertIn("IdentitiesOnly yes", ssh_cfg)
+        self.assertIn(f"IdentityFile {key_path}", ssh_cfg)
+
+        # List & audit
+        lst = self.run_cli("list")
+        self.assertEqual(lst.returncode, 0, lst.stderr)
+        self.assertIn("github-work", lst.stdout)
+
+        aud = self.run_cli("audit")
+        self.assertEqual(aud.returncode, 0, aud.stdout + aud.stderr)
+        self.assertIn("[OK]    github-work", aud.stdout)
+
+    def test_pq_hybrid_profile(self) -> None:
+        supported = ssh_keymgr.supported_key_types()
+        if "ssh-mldsa44-ed25519" not in supported:
+            self.skipTest("OpenSSH does not support ssh-mldsa44-ed25519")
+
+        res = self.run_cli(
+            "add", "pq-server",
+            "--hostname", "pq.example.com",
+            "--user", "admin",
+            "--profile", "pq-hybrid",
+            "--no-passphrase",
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("ssh-mldsa44-ed25519", res.stdout)
+
+        aud = self.run_cli("audit", "pq-server")
+        self.assertEqual(aud.returncode, 0, aud.stdout + aud.stderr)
+
+    def test_import_weak_rsa_rotate_rollback_finalize(self) -> None:
+        # Generate a weak 2048-bit RSA key to simulate an old existing key
+        legacy_key = Path(self.tmpdir.name) / "legacy_id_rsa"
+        subprocess.run(
+            ["ssh-keygen", "-t", "rsa", "-b", "2048", "-N", "", "-f", str(legacy_key)],
+            check=True,
+            capture_output=True,
+        )
+
+        # Import it under management targeting ed25519
+        imp = self.run_cli(
+            "import", "prod-db",
+            "--hostname", "db.internal",
+            "--user", "ops",
+            "--port", "2222",
+            "--key-path", str(legacy_key),
+            "--profile", "ed25519",
+        )
+        self.assertEqual(imp.returncode, 0, imp.stderr)
+
+        # Audit should flag weak RSA (< 3072), profile mismatch, and missing passphrase
+        aud = self.run_cli("audit", "prod-db")
+        self.assertEqual(aud.returncode, 1)
+        self.assertIn("Weak RSA key", aud.stdout)
+        self.assertIn("upgrade recommended", aud.stdout)
+
+        # Phase 1: rotate -> dual-key mode
+        rot = self.run_cli("rotate", "prod-db", "--no-passphrase")
+        self.assertEqual(rot.returncode, 0, rot.stderr)
+
+        inv = json.loads((self.base_dir / "inventory.json").read_text(encoding="utf-8"))
+        key_data = inv["keys"]["prod-db"]
+        old_path = key_data["active_key"]["path"]
+        new_path = key_data["pending_key"]["path"]
+        self.assertNotEqual(old_path, new_path)
+
+        # Verify SSH config lists BOTH keys with pending (new) BEFORE active (old)
+        ssh_cfg = (self.base_dir / "ssh_config").read_text(encoding="utf-8")
+        idx_new = ssh_cfg.index(f"IdentityFile {new_path}")
+        idx_old = ssh_cfg.index(f"IdentityFile {old_path}")
+        self.assertLess(idx_new, idx_old, "Pending key must appear before old key in ssh_config")
+
+        # Test rollback cleanly restores single-key active state
+        rb = self.run_cli("rollback", "prod-db")
+        self.assertEqual(rb.returncode, 0, rb.stderr)
+        ssh_cfg_after_rb = (self.base_dir / "ssh_config").read_text(encoding="utf-8")
+        self.assertNotIn(new_path, ssh_cfg_after_rb)
+        self.assertIn(old_path, ssh_cfg_after_rb)
+
+        # Rotate again and finalize
+        rot2 = self.run_cli("rotate", "prod-db", "--no-passphrase")
+        self.assertEqual(rot2.returncode, 0, rot2.stderr)
+        inv2 = json.loads((self.base_dir / "inventory.json").read_text(encoding="utf-8"))
+        new_path2 = inv2["keys"]["prod-db"]["pending_key"]["path"]
+
+        # pubkey defaults to pending during rotation
+        pk = self.run_cli("pubkey", "prod-db")
+        self.assertEqual(pk.returncode, 0, pk.stderr)
+        self.assertIn("ssh-ed25519", pk.stdout)
+
+        fin = self.run_cli("finalize", "prod-db")
+        self.assertEqual(fin.returncode, 0, fin.stderr)
+
+        inv3 = json.loads((self.base_dir / "inventory.json").read_text(encoding="utf-8"))
+        prod_key = inv3["keys"]["prod-db"]
+        self.assertIsNone(prod_key["pending_key"])
+        self.assertEqual(prod_key["active_key"]["path"], new_path2)
+        self.assertEqual(len(prod_key["retired_keys"]), 1)
+
+        # Old key moved to archive with 0400 permissions
+        archived_old = Path(prod_key["retired_keys"][0]["path"])
+        self.assertTrue(archived_old.exists())
+        self.assertEqual(archived_old.parent, self.base_dir / "archive")
+        self.assertEqual(stat.S_IMODE(archived_old.stat().st_mode), 0o400)
+
+        # SSH config now only has the new key
+        ssh_cfg_final = (self.base_dir / "ssh_config").read_text(encoding="utf-8")
+        self.assertIn(new_path2, ssh_cfg_final)
+        self.assertNotIn(old_path, ssh_cfg_final)
+
+    def test_install_config_idempotent(self) -> None:
+        fake_ssh_cfg = Path(self.tmpdir.name) / ".ssh" / "config"
+        fake_ssh_cfg.parent.mkdir(parents=True, mode=0o700)
+        fake_ssh_cfg.write_text("Host existing\n    HostName example.org\n", encoding="utf-8")
+
+        r1 = self.run_cli("install-config", "--ssh-config", str(fake_ssh_cfg))
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        content1 = fake_ssh_cfg.read_text(encoding="utf-8")
+        self.assertTrue(content1.startswith(f"Include {self.base_dir / 'ssh_config'}\n"))
+        self.assertTrue(fake_ssh_cfg.with_suffix(".bak").exists())
+
+        # Second run should not duplicate Include line
+        r2 = self.run_cli("install-config", "--ssh-config", str(fake_ssh_cfg))
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertEqual(fake_ssh_cfg.read_text(encoding="utf-8"), content1)
+
+    def test_validation_rejects_bad_names(self) -> None:
+        res = self.run_cli(
+            "add", "../escape",
+            "--hostname", "example.com",
+            "--no-passphrase",
+        )
+        self.assertEqual(res.returncode, 2)
+        self.assertIn("Invalid resource name", res.stderr)
+
+    def test_probe_parse_and_evaluate_pq_hybrid(self) -> None:
+        sample_stderr = "\n".join([
+            "debug1: Remote protocol version 2.0, remote software version OpenSSH_10.6",
+            "debug2: peer server KEXINIT proposal",
+            "debug2: KEX algorithms: mlkem768x25519-sha256,sntrup761x25519-sha512,curve25519-sha256",
+            "debug2: host key algorithms: ssh-mldsa44-ed25519,ssh-ed25519,rsa-sha2-512",
+            "debug1: kex: algorithm: mlkem768x25519-sha256",
+            "debug1: SSH2_MSG_EXT_INFO received",
+            "debug1: kex_input_ext_info: server-sig-algs=<ssh-mldsa44-ed25519,ssh-ed25519,sk-ssh-ed25519@openssh.com,rsa-sha2-512,rsa-sha2-256>",
+            "Permission denied (publickey).",
+        ])
+        probe = ssh_keymgr.parse_ssh_probe_output("admin@pq.example.com", sample_stderr)
+        self.assertIsNone(probe.error)
+        self.assertEqual(probe.remote_software, "OpenSSH_10.6")
+        self.assertEqual(probe.negotiated_kex, "mlkem768x25519-sha256")
+        self.assertIn("ssh-mldsa44-ed25519", probe.server_sig_algs)
+
+        local_supported = {"ssh-ed25519", "sk-ssh-ed25519@openssh.com", "ssh-mldsa44-ed25519", "ssh-rsa"}
+        rep = ssh_keymgr.evaluate_probe(probe, dict(ssh_keymgr.DEFAULT_POLICY), local_supported)
+        self.assertTrue(rep["policy_compatible"])
+        self.assertTrue(rep["pq_kex"])
+        self.assertTrue(rep["fido2_supported"])
+        self.assertEqual(rep["best_software_profile"], "pq-hybrid")
+        self.assertEqual(rep["profiles"]["pq-hybrid"]["verdict"], "COMPATIBLE")
+        self.assertEqual(rep["profiles"]["ed25519"]["verdict"], "COMPATIBLE")
+
+    def test_probe_evaluate_legacy_rsa_only_fails_ed25519_policy(self) -> None:
+        sample_stderr = "\n".join([
+            "debug1: Remote protocol version 2.0, remote software version LegacySSH_1.0",
+            "debug2: peer server KEXINIT proposal",
+            "debug2: KEX algorithms: diffie-hellman-group14-sha256",
+            "debug2: host key algorithms: ssh-rsa",
+            "debug1: kex: algorithm: diffie-hellman-group14-sha256",
+            "debug1: SSH2_MSG_EXT_INFO received",
+            "debug1: kex_input_ext_info: server-sig-algs=<ssh-rsa>",
+        ])
+        probe = ssh_keymgr.parse_ssh_probe_output("ops@old-switch.lan", sample_stderr)
+        local_supported = {"ssh-ed25519", "ssh-rsa"}
+        rep = ssh_keymgr.evaluate_probe(probe, dict(ssh_keymgr.DEFAULT_POLICY), local_supported)
+
+        self.assertFalse(rep["policy_compatible"])
+        self.assertEqual(rep["target_verdict"], "SERVER_UNSUPPORTED")
+        self.assertEqual(rep["best_software_profile"], "rsa-legacy")
+        self.assertTrue(any("NOT supported" in w for w in rep["warnings"]))
+        self.assertTrue(any("SHA-1 ssh-rsa" in w for w in rep["warnings"]))
+
+    def test_probe_evaluate_no_ext_info(self) -> None:
+        sample_stderr = "\n".join([
+            "debug1: Remote protocol version 2.0, remote software version dropbear_2015",
+            "debug2: peer server KEXINIT proposal",
+            "debug2: host key algorithms: ssh-rsa,ssh-dss",
+            "debug1: kex: algorithm: diffie-hellman-group14-sha1",
+        ])
+        probe = ssh_keymgr.parse_ssh_probe_output("root@router.lan", sample_stderr)
+        self.assertFalse(probe.ext_info_received)
+        self.assertEqual(probe.server_sig_algs, [])
+        self.assertEqual(probe.server_host_key_algs, ["ssh-rsa", "ssh-dss"])
+
+        rep = ssh_keymgr.evaluate_probe(probe, dict(ssh_keymgr.DEFAULT_POLICY), {"ssh-ed25519", "ssh-rsa"})
+        self.assertFalse(rep["policy_compatible"])
+        self.assertEqual(rep["target_verdict"], "UNKNOWN")
+        self.assertTrue(any("RFC 8308" in w for w in rep["warnings"]))
+
+    def test_cmd_probe_json_for_managed_resource(self) -> None:
+        add_res = self.run_cli(
+            "add", "app-srv",
+            "--hostname", "app.example.com",
+            "--user", "deploy",
+            "--no-passphrase",
+        )
+        self.assertEqual(add_res.returncode, 0, add_res.stderr)
+
+        fake_probe = ssh_keymgr.ProbeResult(
+            target="deploy@app.example.com",
+            remote_software="OpenSSH_9.9",
+            negotiated_kex="mlkem768x25519-sha256",
+            server_sig_algs=["ssh-ed25519", "sk-ssh-ed25519@openssh.com", "rsa-sha2-512"],
+            ext_info_received=True,
+        )
+        buf = io.StringIO()
+        with (
+            mock.patch.object(ssh_keymgr.KeyManager, "run_ssh_probe", return_value=fake_probe),
+            contextlib.redirect_stdout(buf),
+        ):
+            rc = ssh_keymgr.main(["--base-dir", str(self.base_dir), "probe", "app-srv", "--json"])
+
+        self.assertEqual(rc, 0)
+        payload = json.loads(buf.getvalue())
+        self.assertEqual(payload["resource"], "app-srv")
+        self.assertTrue(payload["policy_compatible"])
+        self.assertEqual(payload["best_software_profile"], "ed25519")
+        self.assertTrue(payload["fido2_supported"])
+
+    def test_presets_add_and_codeberg_probe_fallback(self) -> None:
+        # presets command lists codeberg and docs URL
+        pr = self.run_cli("presets")
+        self.assertEqual(pr.returncode, 0, pr.stderr)
+        self.assertIn("codeberg", pr.stdout)
+        self.assertIn("https://docs.codeberg.org/security/ssh-key/", pr.stdout)
+
+        # Adding with --preset codeberg fills hostname, user, deploy_method, profile automatically
+        add_cb = self.run_cli("add", "my-codeberg", "--preset", "codeberg", "--no-passphrase")
+        self.assertEqual(add_cb.returncode, 0, add_cb.stderr)
+        self.assertIn("https://codeberg.org/user/settings/keys", add_cb.stdout)
+
+        inv = json.loads((self.base_dir / "inventory.json").read_text(encoding="utf-8"))
+        cb = inv["resources"]["my-codeberg"]
+        self.assertEqual(cb["hostname"], "codeberg.org")
+        self.assertEqual(cb["user"], "git")
+        self.assertEqual(cb["deploy_method"], "manual")
+        self.assertEqual(cb["preset"], "codeberg")
+
+        # Reject unsupported profile for codeberg preset (e.g. pq-hybrid)
+        bad_cb = self.run_cli("add", "cb-pq", "--preset", "codeberg", "--profile", "pq-hybrid", "--no-passphrase")
+        self.assertEqual(bad_cb.returncode, 2)
+        self.assertIn("not in preset 'codeberg' supported profiles", bad_cb.stderr)
+
+        # Simulate Codeberg SSH server omitting RFC 8308 server-sig-algs
+        codeberg_probe = ssh_keymgr.ProbeResult(
+            target="git@codeberg.org",
+            remote_software="Go",
+            negotiated_kex="curve25519-sha256",
+            server_host_key_algs=["ssh-ed25519", "rsa-sha2-512"],
+            server_sig_algs=[],
+            ext_info_received=False,
+        )
+        buf = io.StringIO()
+        with (
+            mock.patch.object(ssh_keymgr.KeyManager, "run_ssh_probe", return_value=codeberg_probe),
+            contextlib.redirect_stdout(buf),
+        ):
+            rc = ssh_keymgr.main(["--base-dir", str(self.base_dir), "probe", "my-codeberg", "--json"])
+
+        self.assertEqual(rc, 0)
+        payload = json.loads(buf.getvalue())
+        self.assertEqual(payload["preset"], "codeberg")
+        self.assertTrue(payload["used_preset_fallback"])
+        self.assertTrue(payload["policy_compatible"])
+        self.assertEqual(payload["best_software_profile"], "ed25519")
+        self.assertTrue(payload["fido2_supported"])
+        self.assertEqual(payload["profiles"]["pq-hybrid"]["verdict"], "SERVER_UNSUPPORTED")
+        self.assertEqual(payload["profiles"]["ed25519"]["source"], "preset:codeberg")
+
+    def test_reusable_multiple_keys_across_multiple_resources(self) -> None:
+        # Create two reusable keys (primary + backup)
+        r_k1 = self.run_cli("key-add", "work-primary", "--no-passphrase")
+        self.assertEqual(r_k1.returncode, 0, r_k1.stderr)
+        r_k2 = self.run_cli("key-add", "work-backup", "--no-passphrase")
+        self.assertEqual(r_k2.returncode, 0, r_k2.stderr)
+
+        # Reuse BOTH keys on github-work, and attach them to codeberg-work
+        r_gh = self.run_cli(
+            "add", "github-work",
+            "--preset", "github",
+            "--key", "work-primary",
+            "--key", "work-backup",
+        )
+        self.assertEqual(r_gh.returncode, 0, r_gh.stderr)
+        r_cb = self.run_cli(
+            "add", "codeberg-work",
+            "--preset", "codeberg",
+            "--key", "work-primary",
+        )
+        self.assertEqual(r_cb.returncode, 0, r_cb.stderr)
+        r_att = self.run_cli("attach", "codeberg-work", "work-backup")
+        self.assertEqual(r_att.returncode, 0, r_att.stderr)
+
+        # key-list shows both resources using each key
+        kl = self.run_cli("key-list")
+        self.assertEqual(kl.returncode, 0, kl.stderr)
+        self.assertIn("codeberg-work, github-work", kl.stdout)
+
+        inv = json.loads((self.base_dir / "inventory.json").read_text(encoding="utf-8"))
+        p_path = inv["keys"]["work-primary"]["active_key"]["path"]
+        b_old_path = inv["keys"]["work-backup"]["active_key"]["path"]
+
+        # Both resources list both keys in ssh_config
+        cfg = (self.base_dir / "ssh_config").read_text(encoding="utf-8")
+        self.assertEqual(cfg.count(f"IdentityFile {p_path}"), 2)
+        self.assertEqual(cfg.count(f"IdentityFile {b_old_path}"), 2)
+
+        # Rotating shared key 'work-backup' enables dual-key fallback on BOTH resources!
+        rot = self.run_cli("rotate", "work-backup", "--no-passphrase")
+        self.assertEqual(rot.returncode, 0, rot.stderr)
+        self.assertIn("codeberg-work, github-work", rot.stdout)
+
+        inv2 = json.loads((self.base_dir / "inventory.json").read_text(encoding="utf-8"))
+        b_new_path = inv2["keys"]["work-backup"]["pending_key"]["path"]
+        cfg2 = (self.base_dir / "ssh_config").read_text(encoding="utf-8")
+        self.assertEqual(cfg2.count(f"IdentityFile {b_new_path}"), 2)
+        self.assertEqual(cfg2.count(f"IdentityFile {b_old_path}"), 2)
+
+        # Finalize updates BOTH resources cleanly
+        fin = self.run_cli("finalize", "work-backup")
+        self.assertEqual(fin.returncode, 0, fin.stderr)
+        cfg3 = (self.base_dir / "ssh_config").read_text(encoding="utf-8")
+        self.assertEqual(cfg3.count(f"IdentityFile {b_new_path}"), 2)
+        self.assertNotIn(b_old_path, cfg3)
+
+        # Detach backup key from codeberg-work; still attached to github-work
+        det = self.run_cli("detach", "codeberg-work", "work-backup")
+        self.assertEqual(det.returncode, 0, det.stderr)
+        cfg4 = (self.base_dir / "ssh_config").read_text(encoding="utf-8")
+        self.assertEqual(cfg4.count(f"IdentityFile {b_new_path}"), 1)
+
+        # Detaching the last remaining key without --force is rejected
+        det_last = self.run_cli("detach", "codeberg-work", "work-primary")
+        self.assertEqual(det_last.returncode, 2)
+        self.assertIn("only key attached", det_last.stderr)
+
+    def test_ssh_ca_sign_rotate_audit_and_krl_revoke(self) -> None:
+        # 1. Initialize user CA and host CA
+        r_uca = self.run_cli("ca-init", "corp-user-ca", "--ca-type", "user", "--no-passphrase")
+        self.assertEqual(r_uca.returncode, 0, r_uca.stderr)
+        r_hca = self.run_cli("ca-init", "corp-host-ca", "--ca-type", "host", "--no-passphrase")
+        self.assertEqual(r_hca.returncode, 0, r_hca.stderr)
+
+        # Host CA pubkey formatted for known_hosts
+        kh = self.run_cli("ca-pubkey", "corp-host-ca", "--known-hosts-pattern", "*.corp.internal")
+        self.assertEqual(kh.returncode, 0, kh.stderr)
+        self.assertTrue(kh.stdout.startswith("@cert-authority *.corp.internal ssh-ed25519 "))
+
+        # 2. Add a resource and sign its key with corp-user-ca
+        r_add = self.run_cli(
+            "add", "prod-bastion",
+            "--hostname", "bastion.corp.internal",
+            "--user", "alice",
+            "--no-passphrase",
+        )
+        self.assertEqual(r_add.returncode, 0, r_add.stderr)
+
+        r_sign = self.run_cli(
+            "cert-sign", "corp-user-ca", "prod-bastion",
+            "--principals", "alice,ops",
+            "--validity", "+48h",
+        )
+        self.assertEqual(r_sign.returncode, 0, r_sign.stderr)
+
+        inv = json.loads((self.base_dir / "inventory.json").read_text(encoding="utf-8"))
+        cert_meta = inv["keys"]["prod-bastion"]["active_key"]["cert"]
+        cert_path = Path(cert_meta["cert_path"])
+        self.assertTrue(cert_path.exists())
+        self.assertEqual(cert_meta["serial"], 1)
+        self.assertEqual(cert_meta["principals"], ["alice", "ops"])
+
+        # ssh_config includes CertificateFile
+        ssh_cfg = (self.base_dir / "ssh_config").read_text(encoding="utf-8")
+        self.assertIn(f"CertificateFile {cert_path}", ssh_cfg)
+
+        # cert-show displays principals & serial
+        r_show = self.run_cli("cert-show", "prod-bastion")
+        self.assertEqual(r_show.returncode, 0, r_show.stderr)
+        self.assertIn("Serial: 1", r_show.stdout)
+        self.assertIn("alice", r_show.stdout)
+
+        # Audit passes for valid 48h cert
+        aud_ok = self.run_cli("audit", "prod-bastion")
+        self.assertEqual(aud_ok.returncode, 0, aud_ok.stdout + aud_ok.stderr)
+
+        # 3. Revoke serial 1 into KRL and verify with `ssh-keygen -Q`
+        r_rev = self.run_cli("cert-revoke", "corp-user-ca", "--key", "prod-bastion")
+        self.assertEqual(r_rev.returncode, 0, r_rev.stderr)
+        krl_path = self.base_dir / "cas" / "corp-user-ca.krl"
+        self.assertTrue(krl_path.exists())
+        q_proc = subprocess.run(
+            ["ssh-keygen", "-Q", "-f", str(krl_path), str(cert_path)],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertNotEqual(q_proc.returncode, 0)
+        self.assertIn("REVOKED", q_proc.stdout)
+
+        # 4. Expired cert triggers audit ERROR
+        r_exp = self.run_cli(
+            "cert-sign", "corp-user-ca", "prod-bastion",
+            "--principals", "alice",
+            "--validity", "-2h:-1h",
+        )
+        self.assertEqual(r_exp.returncode, 0, r_exp.stderr)
+        aud_exp = self.run_cli("audit", "prod-bastion")
+        self.assertEqual(aud_exp.returncode, 1)
+        self.assertIn("EXPIRED", aud_exp.stdout)
+
+        # 5. Zero-downtime dual-CA rotation
+        r_car = self.run_cli("ca-rotate", "corp-user-ca", "--no-passphrase")
+        self.assertEqual(r_car.returncode, 0, r_car.stderr)
+        ca_both = self.run_cli("ca-pubkey", "corp-user-ca", "--all-active")
+        self.assertEqual(ca_both.returncode, 0, ca_both.stderr)
+        self.assertEqual(len([ln for ln in ca_both.stdout.splitlines() if ln.strip()]), 2)
+
+        r_caf = self.run_cli("ca-finalize", "corp-user-ca")
+        self.assertEqual(r_caf.returncode, 0, r_caf.stderr)
+        ca_one = self.run_cli("ca-pubkey", "corp-user-ca", "--all-active")
+        self.assertEqual(len([ln for ln in ca_one.stdout.splitlines() if ln.strip()]), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
