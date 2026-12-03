@@ -2488,11 +2488,222 @@ class KeyManager:
 
 
 # ---------------------------------------------------------------------------
+# Shell Completion (bash, zsh, fish)
+# ---------------------------------------------------------------------------
+
+FILE_VALUE_OPTIONS: frozenset[str] = frozenset({
+    "--base-dir",
+    "--key-path",
+    "--auth-key",
+    "--pub-file",
+    "--cert-file",
+    "--krl",
+    "--ssh-config",
+})
+
+BASH_COMPLETION_SCRIPT = r"""# bash completion for ssh-keymgr
+# Install: eval "$(ssh-keymgr completion bash)"
+_ssh_keymgr_completions() {
+    local cur="${COMP_WORDS[COMP_CWORD]}"
+    local out
+    out="$("${COMP_WORDS[0]}" _complete --cword "$COMP_CWORD" -- "${COMP_WORDS[@]}" 2>/dev/null)" || return 0
+    if [[ "$out" == "__FILE__" ]]; then
+        COMPREPLY=( $(compgen -f -- "$cur") )
+        return 0
+    fi
+    COMPREPLY=( $(compgen -W "$out" -- "$cur") )
+}
+complete -F _ssh_keymgr_completions ssh-keymgr
+"""
+
+ZSH_COMPLETION_SCRIPT = r"""#compdef ssh-keymgr
+# zsh completion for ssh-keymgr
+# Install: eval "$(ssh-keymgr completion zsh)"
+_ssh_keymgr() {
+    local -a candidates
+    local out
+    local cword=$((CURRENT - 1))
+    out="$("${words[1]}" _complete --cword "$cword" -- "${words[@]}" 2>/dev/null)" || return 0
+    if [[ "$out" == "__FILE__" ]]; then
+        _files
+        return 0
+    fi
+    candidates=(${(f)out})
+    compadd -a candidates
+}
+if (( $+functions[compdef] )); then
+    compdef _ssh_keymgr ssh-keymgr
+fi
+"""
+
+FISH_COMPLETION_SCRIPT = r"""# fish completion for ssh-keymgr
+# Install: ssh-keymgr completion fish | source
+function __ssh_keymgr_complete
+    set -l tokens (commandline -opc)
+    set -l current (commandline -ct)
+    set -l words $tokens $current
+    set -l cword (math (count $words) - 1)
+    set -l out ($words[1] _complete --cword $cword -- $words 2>/dev/null)
+    if test "$out" = "__FILE__"
+        __fish_complete_path "$current"
+        return
+    end
+    for item in $out
+        echo $item
+    end
+end
+complete -c ssh-keymgr -f -a '(__ssh_keymgr_complete)'
+"""
+
+
+def _load_inventory_readonly(base_dir: Path) -> dict[str, Any]:
+    inv_path = base_dir.expanduser().resolve() / "inventory.json"
+    if not inv_path.is_file():
+        return {"resources": {}, "keys": {}, "cas": {}}
+    try:
+        return json.loads(inv_path.read_text(encoding="utf-8"))
+    except Exception:
+        return {"resources": {}, "keys": {}, "cas": {}}
+
+
+def compute_completions(words: list[str], cword: int, default_base_dir: str) -> list[str]:
+    """Compute context-aware completion candidates for the word at index `cword`."""
+    if cword < 0:
+        return []
+    cur = words[cword] if cword < len(words) else ""
+    prev = words[cword - 1] if cword > 0 and cword - 1 < len(words) else ""
+
+    # Respect --base-dir if provided on the command line
+    base_dir_str = default_base_dir
+    for i, w in enumerate(words):
+        if w == "--base-dir" and i + 1 < len(words):
+            base_dir_str = words[i + 1]
+        elif w.startswith("--base-dir="):
+            base_dir_str = w.split("=", 1)[1]
+
+    parser = build_parser()
+    subparsers_action = next(
+        a for a in parser._actions if isinstance(a, argparse._SubParsersAction)
+    )
+    primary_commands = [
+        name for _title, names in COMMAND_GROUPS for name in names
+        if name in subparsers_action.choices
+    ]
+
+    # Check if previous token expects a value
+    if prev in FILE_VALUE_OPTIONS:
+        return ["__FILE__"]
+
+    # Locate the active subcommand (first non-option token after argv[0], skipping --base-dir value)
+    cmd_name: str | None = None
+    cmd_idx: int | None = None
+    i = 1
+    while i < min(cword, len(words)):
+        tok = words[i]
+        if tok == "--base-dir":
+            i += 2
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        if tok in subparsers_action.choices:
+            cmd_name = tok
+            cmd_idx = i
+            break
+        i += 1
+
+    # Completing top-level flags or subcommand name
+    if cmd_name is None:
+        if cur.startswith("-"):
+            return [opt for opt in ("-h", "--help", "--base-dir") if opt.startswith(cur)]
+        return [c for c in primary_commands if c.startswith(cur)]
+
+    subparser = subparsers_action.choices[cmd_name]
+
+    # Map option flags -> action for this subcommand
+    opt_actions: dict[str, argparse.Action] = {}
+    for act in subparser._actions:
+        for opt_str in act.option_strings:
+            opt_actions[opt_str] = act
+
+    inv = _load_inventory_readonly(Path(base_dir_str))
+    res_names = sorted(inv.get("resources", {}).keys())
+    key_names = sorted(inv.get("keys", {}).keys())
+    ca_names = sorted(inv.get("cas", {}).keys())
+    key_or_res = sorted(set(key_names) | set(res_names))
+
+    # Completing an option value for `prev`
+    if prev in opt_actions:
+        act = opt_actions[prev]
+        if act.nargs != 0:
+            if prev == "--key":
+                return [k for k in key_names if k.startswith(cur)]
+            if act.choices:
+                return [str(c) for c in act.choices if str(c).startswith(cur)]
+            return []
+
+    # Completing an option flag
+    if cur.startswith("-"):
+        return sorted(opt for opt in opt_actions if opt.startswith(cur))
+
+    # Count positional arguments already provided after `cmd_idx`
+    pos_args: list[str] = []
+    j = (cmd_idx or 0) + 1
+    while j < min(cword, len(words)):
+        tok = words[j]
+        if tok in opt_actions:
+            act = opt_actions[tok]
+            j += 1 if act.nargs == 0 else 2
+            continue
+        if tok.startswith("-"):
+            j += 1
+            continue
+        pos_args.append(tok)
+        j += 1
+
+    pos_index = len(pos_args)
+    canonical = {
+        "rm": "remove",
+        "delete": "remove",
+        "edit": "update",
+        "mod": "update",
+        "key-rm": "key-remove",
+    }.get(cmd_name, cmd_name)
+
+    candidates: list[str] = []
+    if canonical == "completion" and pos_index == 0:
+        candidates = ["bash", "zsh", "fish"]
+    elif canonical in {"update", "remove", "deploy", "verify", "audit", "probe"} and pos_index == 0:
+        candidates = res_names
+    elif canonical == "attach":
+        candidates = res_names if pos_index == 0 else key_names
+    elif canonical == "detach":
+        if pos_index == 0:
+            candidates = res_names
+        elif pos_index == 1:
+            attached = (inv.get("resources", {}).get(pos_args[0]) or {}).get("key_names", [])
+            candidates = sorted(attached)
+    elif canonical == "key-remove" and pos_index == 0:
+        candidates = key_names
+    elif canonical in {"rotate", "finalize", "rollback", "pubkey", "cert-show"} and pos_index == 0:
+        candidates = key_or_res
+    elif canonical in {"ca-pubkey", "ca-rotate", "ca-finalize", "ca-rollback", "cert-revoke"} and pos_index == 0:
+        candidates = ca_names
+    elif canonical == "cert-sign":
+        if pos_index == 0:
+            candidates = ca_names
+        elif pos_index == 1:
+            candidates = key_or_res
+
+    return [c for c in candidates if c.startswith(cur)]
+
+
+# ---------------------------------------------------------------------------
 # CLI Definition
 # ---------------------------------------------------------------------------
 
 COMMAND_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("Setup & Policy", ("install-config", "profiles", "presets", "policy")),
+    ("Setup & Policy", ("install-config", "completion", "profiles", "presets", "policy")),
     ("Reusable Keys", ("key-add", "key-import", "key-list", "key-remove", "pubkey")),
     ("Resources", ("add", "import", "list", "update", "remove", "attach", "detach")),
     ("Deployment, Verification & Rotation", ("deploy", "verify", "rotate", "finalize", "rollback")),
@@ -2513,6 +2724,7 @@ class _GroupedSubcommandFormatter(argparse.HelpFormatter):
             help_map = {
                 sub.dest: (sub.help or "")
                 for sub in action._get_subactions()
+                if sub.help != argparse.SUPPRESS
             }
             seen: set[str] = set()
             lines: list[str] = []
@@ -2808,9 +3020,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_cr.add_argument("--pub-file", help="External public key or cert file to revoke.")
     p_cr.add_argument("--krl", help="Custom KRL output path (default: <base-dir>/cas/<ca>.krl).")
 
-    # install-config
+    # install-config & shell completion
     p_ic = sub.add_parser("install-config", help="Add an Include directive for managed hosts into ~/.ssh/config.")
     p_ic.add_argument("--ssh-config", default="~/.ssh/config", help="Path to user SSH config (default: ~/.ssh/config).")
+
+    p_comp = sub.add_parser("completion", help="Print shell completion script for bash, zsh, or fish.")
+    p_comp.add_argument("shell", choices=("bash", "zsh", "fish"), help="Target shell.")
+
+    p_int_comp = sub.add_parser("_complete", help=argparse.SUPPRESS)
+    p_int_comp.add_argument("--cword", type=int, required=True)
+    p_int_comp.add_argument("words", nargs=argparse.REMAINDER)
 
     return parser
 
@@ -2886,6 +3105,19 @@ def main(argv: list[str] | None = None) -> int:
             mgr.cmd_cert_revoke(args)
         elif args.command == "install-config":
             mgr.cmd_install_config(args)
+        elif args.command == "completion":
+            scripts = {
+                "bash": BASH_COMPLETION_SCRIPT,
+                "zsh": ZSH_COMPLETION_SCRIPT,
+                "fish": FISH_COMPLETION_SCRIPT,
+            }
+            print(scripts[args.shell], end="")
+        elif args.command == "_complete":
+            words = list(args.words)
+            if words and words[0] == "--":
+                words = words[1:]
+            for item in compute_completions(words, args.cword, args.base_dir):
+                print(item)
         else:
             parser.error(f"Unhandled command: {args.command}")
         return 0
