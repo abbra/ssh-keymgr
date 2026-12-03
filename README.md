@@ -40,7 +40,7 @@ A zero-dependency Python 3 toolkit for generating, auditing, probing, and **upgr
 
 ## Installation & Quick Start
 
-No third-party Python runtime dependencies are required (Python 3.10+ stdlib + OpenSSH).
+No third-party Python runtime dependencies are required (Python 3.6+ / RHEL 8+ stdlib + OpenSSH).
 
 ```bash
 # Install with pip from a local checkout or GitHub

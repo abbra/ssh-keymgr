@@ -26,7 +26,9 @@ class build_py(build_py):
         for src, rel in _DATA:
             s, d = os.path.join(ROOT, src), os.path.join(dest, rel)
             if os.path.isdir(s):
-                shutil.copytree(s, d, dirs_exist_ok=True, ignore=_IGNORE)
+                if os.path.exists(d):
+                    shutil.rmtree(d)
+                shutil.copytree(s, d, ignore=_IGNORE)
             else:
                 os.makedirs(os.path.dirname(d), exist_ok=True)
                 shutil.copy2(s, d)

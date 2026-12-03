@@ -29,6 +29,18 @@ jobs:
       - name: Unit tests
         run: python3 -m unittest -v test_ssh_keymgr.py
 
+  unit-rhel8:
+    runs-on: ubuntu-24.04
+    container:
+      image: rockylinux:8
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install OpenSSH and Python 3.6
+        run: dnf install -y --setopt=install_weak_deps=False openssh-clients python36
+      - name: Unit tests on RHEL 8 Python 3.6
+        run: python3 -m unittest -v test_ssh_keymgr.py
+
   unit-fedora:
     runs-on: ubuntu-24.04
     container:

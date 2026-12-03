@@ -7,7 +7,7 @@ name = "ssh-keymgr"
 description = "Generate, audit, probe, and zero-downtime upgrade safe SSH keys, PKCS#11 tokens, and CAs"
 readme = "README.md"
 license = {text = "GPL-3.0-or-later"}
-requires-python = ">=3.10"
+requires-python = ">=3.6"
 dependencies = []
 dynamic = ["version"]
 
