@@ -1062,6 +1062,177 @@ class KeyManager:
                 f"{active.get('key_type', '?'):<16} {age_days:<7} {state:<20} {used_by}"
             )
 
+    def _dispose_key_files(self, kobj: dict[str, Any], *, delete_files: bool = False) -> None:
+        """Archive (default) or delete managed key/cert files for a key entry."""
+        for slot in ("active_key", "pending_key"):
+            rec = kobj.get(slot)
+            if not rec:
+                continue
+            key_path = Path(rec["path"])
+            if key_path.parent != self.keys_dir:
+                continue  # Never touch external --in-place keys outside managed keys_dir
+            candidates = [key_path, Path(f"{key_path}.pub")]
+            cert_path_str = (rec.get("cert") or {}).get("cert_path")
+            if cert_path_str:
+                candidates.append(Path(cert_path_str))
+            for p in candidates:
+                if not p.exists():
+                    continue
+                if delete_files:
+                    p.unlink()
+                else:
+                    ensure_private_dir(self.archive_dir)
+                    dst = self.archive_dir / f"removed_{p.name}"
+                    shutil.move(str(p), str(dst))
+                    os.chmod(dst, 0o444 if p.name.endswith(".pub") else 0o400)
+
+    def cmd_key_remove(self, args: argparse.Namespace) -> None:
+        """Remove a reusable key (archiving its files by default)."""
+        data = self.load_inventory()
+        kname = validate_resource_name(args.name)
+        if kname not in data["keys"]:
+            raise KeyMgrError(f"Unknown key: {kname}")
+
+        used_by = self.resources_using_key(data, kname)
+        if used_by and not args.force:
+            raise KeyMgrError(
+                f"Key '{kname}' is still attached to resource(s): {', '.join(used_by)}. "
+                "Detach it first or pass --force."
+            )
+
+        for rname in used_by:
+            res = data["resources"][rname]
+            res["key_names"] = [k for k in res.get("key_names", []) if k != kname]
+            res["updated_at"] = utc_now_iso()
+
+        kobj = data["keys"].pop(kname)
+        self._dispose_key_files(kobj, delete_files=args.delete_files)
+        self.save_inventory(data)
+        self.write_ssh_config(data)
+        action = "Deleted" if args.delete_files else "Archived"
+        print(f"Removed key '{kname}' ({action.lower()} managed key files).")
+
+    def cmd_update(self, args: argparse.Namespace) -> None:
+        """Update properties of an existing managed resource and regenerate SSH config."""
+        data = self.load_inventory()
+        rname = validate_resource_name(args.name)
+        if rname not in data["resources"]:
+            raise KeyMgrError(f"Unknown resource: {rname}")
+
+        res = data["resources"][rname]
+        changed: list[str] = []
+
+        if args.hostname is not None:
+            res["hostname"] = validate_config_value("hostname", args.hostname)
+            changed.append("hostname")
+        if args.user is not None:
+            res["user"] = validate_config_value("user", args.user) if args.user else None
+            changed.append("user")
+        if args.port is not None:
+            if not (1 <= args.port <= 65535):
+                raise KeyMgrError("--port must be between 1 and 65535.")
+            res["port"] = args.port
+            changed.append("port")
+        if args.proxy_jump is not None:
+            res["proxy_jump"] = validate_config_value("proxy-jump", args.proxy_jump) if args.proxy_jump else None
+            changed.append("proxy_jump")
+        if args.clear_preset:
+            res["preset"] = None
+            changed.append("preset")
+        elif args.preset is not None:
+            resolve_preset(args.preset)  # validate name
+            res["preset"] = args.preset
+            changed.append("preset")
+        if args.deploy_method is not None:
+            res["deploy_method"] = args.deploy_method
+            changed.append("deploy_method")
+        if args.verify_cmd is not None:
+            res["verify_cmd"] = validate_config_value("verify-cmd", args.verify_cmd) if args.verify_cmd else None
+            changed.append("verify_cmd")
+        if args.profile is not None:
+            res["profile"] = args.profile
+            changed.append("profile")
+
+        if args.clear_extra_config:
+            res["extra_config"] = []
+            changed.append("extra_config")
+        elif args.extra_config is not None:
+            res["extra_config"] = [validate_config_value("extra-config", item) for item in args.extra_config]
+            changed.append("extra_config")
+        if args.add_extra_config:
+            extras = list(res.get("extra_config", []))
+            for item in args.add_extra_config:
+                val = validate_config_value("extra-config", item)
+                if val not in extras:
+                    extras.append(val)
+            res["extra_config"] = extras
+            if "extra_config" not in changed:
+                changed.append("extra_config")
+
+        if not changed:
+            raise KeyMgrError("No properties specified to update. Run 'ssh-keymgr update --help' for options.")
+
+        # Validate resulting profile & attached keys against preset (if any)
+        preset = resolve_preset(res.get("preset"), res.get("hostname"))
+        if preset:
+            prof = res.get("profile")
+            if prof and prof not in preset.supported_profiles:
+                raise KeyMgrError(
+                    f"Profile '{prof}' is not supported by preset '{preset.name}' "
+                    f"({', '.join(preset.supported_profiles)}). See {preset.docs_url}"
+                )
+            for kname in res.get("key_names", []):
+                kprof = (data["keys"].get(kname) or {}).get("profile")
+                if kprof and kprof not in preset.supported_profiles:
+                    raise KeyMgrError(
+                        f"Attached key '{kname}' (profile '{kprof}') is not supported by preset '{preset.name}'."
+                    )
+
+        res["updated_at"] = utc_now_iso()
+        self.save_inventory(data)
+        self.write_ssh_config(data)
+        print(f"Updated resource '{rname}' ({', '.join(changed)}) and regenerated {self.ssh_config_path}.")
+
+    def cmd_remove(self, args: argparse.Namespace) -> None:
+        """Delete a managed resource and update generated SSH config."""
+        data = self.load_inventory()
+        rname = validate_resource_name(args.name)
+        if rname not in data["resources"]:
+            raise KeyMgrError(f"Unknown resource: {rname}")
+
+        res = data["resources"].pop(rname)
+        knames = list(res.get("key_names", []))
+
+        unused_keys: list[str] = []
+        shared_keys: list[tuple[str, list[str]]] = []
+        for kname in knames:
+            if kname not in data["keys"]:
+                continue
+            still_used = self.resources_using_key(data, kname)
+            if still_used:
+                shared_keys.append((kname, still_used))
+            else:
+                unused_keys.append(kname)
+
+        if args.archive_unused_keys or args.delete_unused_keys:
+            for kname in unused_keys:
+                kobj = data["keys"].pop(kname)
+                self._dispose_key_files(kobj, delete_files=args.delete_unused_keys)
+
+        self.save_inventory(data)
+        self.write_ssh_config(data)
+
+        print(f"Removed resource '{rname}' and updated {self.ssh_config_path}.")
+        for kname, users in shared_keys:
+            print(f"  Kept shared key '{kname}' (still used by: {', '.join(users)}).")
+        if unused_keys:
+            if args.delete_unused_keys:
+                print(f"  Deleted unused key(s): {', '.join(unused_keys)}.")
+            elif args.archive_unused_keys:
+                print(f"  Archived unused key(s): {', '.join(unused_keys)}.")
+            else:
+                print(f"  Unused key(s) kept in inventory: {', '.join(unused_keys)} (remove with 'key-remove').")
+
     def cmd_attach(self, args: argparse.Namespace) -> None:
         """Attach one or more existing reusable keys to a resource."""
         data = self.load_inventory()
@@ -1565,17 +1736,21 @@ class KeyManager:
     def _ssh_base_args(
         self,
         res: dict[str, Any],
-        identity_file: str,
+        identity_file: str | None = None,
         *,
         profile: str | None = None,
+        batch_mode: bool = True,
     ) -> list[str]:
-        cmd = [
-            "ssh",
-            "-i", identity_file,
-            "-o", "IdentitiesOnly=yes",
-            "-o", "BatchMode=yes",
-            "-o", "ConnectTimeout=10",
-        ]
+        cmd = ["ssh"]
+        if identity_file:
+            cmd.extend(["-i", identity_file, "-o", "IdentitiesOnly=yes"])
+        else:
+            # Override any managed Host block's IdentitiesOnly=yes so existing
+            # ssh-agent / default ~/.ssh/id_* / GSSAPI auth works during bootstrap.
+            cmd.extend(["-o", "IdentitiesOnly=no"])
+        if batch_mode:
+            cmd.extend(["-o", "BatchMode=yes"])
+        cmd.extend(["-o", "ConnectTimeout=10"])
         if profile == "pq-hybrid":
             cmd.extend(["-o", "PubkeyAcceptedAlgorithms=+ssh-mldsa44-ed25519,ssh-mldsa44-ed25519-cert"])
         if res.get("port") and int(res["port"]) != 22:
@@ -1587,37 +1762,80 @@ class KeyManager:
         return cmd
 
     def cmd_deploy(self, args: argparse.Namespace) -> None:
-        """Phase 1b (SSH hosts): Append pending public key to remote ~/.ssh/authorized_keys."""
+        """Install active (bootstrap) or pending (rotation) public key(s) to remote ~/.ssh/authorized_keys."""
         data = self.load_inventory()
         rname = validate_resource_name(args.name)
         if rname not in data["resources"]:
             raise KeyMgrError(f"Unknown resource: {rname}")
         res = data["resources"][rname]
-        kname, _ = self.resolve_key_target(data, rname, args.key)
-        kobj = data["keys"][kname]
 
-        pending = kobj.get("pending_key")
-        active = kobj.get("active_key")
-        if not pending:
-            raise KeyMgrError(f"Key '{kname}' has no pending rotation. Run 'rotate {kname}' first.")
         if res.get("deploy_method") != "ssh" and not args.force:
             raise KeyMgrError(
                 f"Resource '{rname}' has deploy_method={res.get('deploy_method')!r}. "
                 "Add the public key manually, or pass --force if it supports SSH authorized_keys."
             )
 
-        new_pub = read_public_key(Path(pending["path"]))
+        auth_key_path: str | None = None
+        if args.auth_key:
+            resolved_auth = Path(args.auth_key).expanduser().resolve()
+            if not resolved_auth.exists():
+                raise KeyMgrError(f"Authentication key file not found: {resolved_auth}")
+            auth_key_path = str(resolved_auth)
+
+        # Determine which attached key(s) to deploy
+        if args.key:
+            kname, _ = self.resolve_key_target(data, rname, args.key)
+            target_keys = [kname]
+        else:
+            knames = list(res.get("key_names", []))
+            if not knames:
+                raise KeyMgrError(f"Resource '{rname}' has no attached keys.")
+            rotating = [k for k in knames if data["keys"].get(k, {}).get("pending_key")]
+            target_keys = rotating if rotating else knames
+
         remote_script = (
             "umask 077 && mkdir -p ~/.ssh && chmod 700 ~/.ssh && "
             "touch ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys && "
             "KEY=$(cat) && "
             "grep -qxF \"$KEY\" ~/.ssh/authorized_keys || printf '%s\\n' \"$KEY\" >> ~/.ssh/authorized_keys"
         )
-        cmd = self._ssh_base_args(res, active["path"]) + [remote_script]
-        print(f"Deploying pending public key '{kname}' to '{rname}' using existing active key...")
-        run_cmd(cmd, capture=True, check=True, input_text=new_pub + "\n")
-        print(f"Deployed new public key to '{rname}'. Old key remains untouched.")
-        print(f"Next: run 'ssh-keymgr verify {rname} --key {kname}' to confirm the new key works.")
+
+        for kname in target_keys:
+            kobj = data["keys"][kname]
+            pending = kobj.get("pending_key")
+            active = kobj.get("active_key")
+            deploy_rec = pending or active
+            if not deploy_rec:
+                raise KeyMgrError(f"Key '{kname}' has no public key to deploy.")
+            slot_label = "pending" if pending else "active"
+
+            if auth_key_path is not None:
+                conn_identity: str | None = auth_key_path
+                auth_desc = f"specified auth key {auth_key_path}"
+            elif args.default_auth:
+                conn_identity = None
+                auth_desc = "default SSH authentication (agent/default keys)"
+            elif pending and active:
+                conn_identity = active["path"]
+                auth_desc = f"existing active key '{kname}'"
+            else:
+                conn_identity = None
+                auth_desc = "default SSH authentication (agent/default keys)"
+
+            new_pub = read_public_key(Path(deploy_rec["path"]))
+            cmd = self._ssh_base_args(
+                res,
+                conn_identity,
+                batch_mode=not args.interactive,
+            ) + [remote_script]
+            print(f"Deploying {slot_label} public key '{kname}' to '{rname}' using {auth_desc}...")
+            run_cmd(cmd, capture=not args.interactive, check=True, input_text=new_pub + "\n")
+            print(f"Deployed {slot_label} public key '{kname}' to '{rname}'. Existing authorized_keys remain untouched.")
+
+            if args.verify:
+                self.cmd_verify(argparse.Namespace(name=rname, key=kname, verify_cmd=None))
+            else:
+                print(f"Next: run 'ssh-keymgr verify {rname} --key {kname}' to confirm the key works.")
 
     def cmd_verify(self, args: argparse.Namespace) -> None:
         """Phase 2: Verify authentication strictly using the pending (or active) key."""
@@ -2273,10 +2491,58 @@ class KeyManager:
 # CLI Definition
 # ---------------------------------------------------------------------------
 
+COMMAND_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("Setup & Policy", ("install-config", "profiles", "presets", "policy")),
+    ("Reusable Keys", ("key-add", "key-import", "key-list", "key-remove", "pubkey")),
+    ("Resources", ("add", "import", "list", "update", "remove", "attach", "detach")),
+    ("Deployment, Verification & Rotation", ("deploy", "verify", "rotate", "finalize", "rollback")),
+    ("Inspection & Auditing", ("probe", "audit")),
+    (
+        "SSH Certificate Authorities (CA) & Certificates",
+        ("ca-init", "ca-list", "ca-pubkey", "ca-rotate", "ca-finalize", "ca-rollback",
+         "cert-sign", "cert-show", "cert-revoke"),
+    ),
+)
+
+
+class _GroupedSubcommandFormatter(argparse.HelpFormatter):
+    """Render subcommands grouped into logical sections in top-level --help."""
+
+    def _format_action(self, action: argparse.Action) -> str:
+        if isinstance(action, argparse._SubParsersAction):
+            help_map = {
+                sub.dest: (sub.help or "")
+                for sub in action._get_subactions()
+            }
+            seen: set[str] = set()
+            lines: list[str] = []
+            width = max((len(name) for name in help_map), default=12) + 2
+
+            for title, names in COMMAND_GROUPS:
+                present = [n for n in names if n in help_map]
+                if not present:
+                    continue
+                lines.append(f"\n{title}:")
+                for name in present:
+                    seen.add(name)
+                    lines.append(f"  {name:<{width}}{help_map[name]}")
+
+            remaining = [n for n in help_map if n not in seen]
+            if remaining:
+                lines.append("\nOther:")
+                for name in remaining:
+                    lines.append(f"  {name:<{width}}{help_map[name]}")
+
+            return "\n".join(lines).lstrip("\n") + "\n"
+        return super()._format_action(action)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="ssh-keymgr",
-        description="Produce, audit, and zero-downtime upgrade safe SSH keys across resources.",
+        description="Produce, audit, probe, and zero-downtime upgrade safe SSH keys and CAs across resources.",
+        epilog="Run 'ssh-keymgr <command> --help' for options of a specific command.",
+        formatter_class=_GroupedSubcommandFormatter,
     )
     parser.add_argument(
         "--base-dir",
@@ -2284,7 +2550,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Directory for managed keys, inventory, and generated SSH config (default: ~/.ssh/keymgr).",
     )
 
-    sub = parser.add_subparsers(dest="command", required=True)
+    sub = parser.add_subparsers(dest="command", required=True, title=argparse.SUPPRESS, metavar="<command>")
 
     # profiles
     sub.add_parser("profiles", help="Show supported cryptographic profiles and local OpenSSH capabilities.")
@@ -2311,6 +2577,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_ki.add_argument("--in-place", action="store_true", help="Reference existing key in place instead of copying.")
 
     sub.add_parser("key-list", help="List all reusable keys and which resources use each key.")
+
+    p_kr = sub.add_parser("key-remove", aliases=("key-rm",), help="Remove a reusable key (archives key files by default).")
+    p_kr.add_argument("name", help="Reusable key name to remove.")
+    p_kr.add_argument("--delete-files", action="store_true", help="Delete managed key files instead of archiving.")
+    p_kr.add_argument("--force", action="store_true", help="Detach from resources and remove even if still in use.")
 
     p_att = sub.add_parser("attach", help="Attach one or more existing reusable keys to a resource.")
     p_att.add_argument("resource", help="Managed resource name.")
@@ -2364,6 +2635,39 @@ def build_parser() -> argparse.ArgumentParser:
     # list
     sub.add_parser("list", help="List managed resources and their attached keys.")
 
+    # update
+    p_upd = sub.add_parser("update", aliases=("edit", "mod"), help="Update properties of an existing managed resource.")
+    p_upd.add_argument("name", help="Managed resource name to update.")
+    p_upd.add_argument("--hostname", help="New remote hostname or IP.")
+    p_upd.add_argument("--user", help="New SSH username (pass '' to clear).")
+    p_upd.add_argument("--port", type=int, help="New SSH port (1-65535).")
+    p_upd.add_argument("--proxy-jump", help="New ProxyJump bastion (pass '' to clear).")
+    preset_grp = p_upd.add_mutually_exclusive_group()
+    preset_grp.add_argument("--preset", choices=list(RESOURCE_PRESETS), help="Set resource preset.")
+    preset_grp.add_argument("--clear-preset", action="store_true", help="Clear resource preset.")
+    p_upd.add_argument("--profile", choices=list(PROFILES), help="Target key strength profile.")
+    p_upd.add_argument("--deploy-method", choices=("ssh", "manual"), help="Public key deployment method.")
+    p_upd.add_argument("--verify-cmd", help="Custom remote command for 'verify' (pass '' to clear).")
+    ec_grp = p_upd.add_mutually_exclusive_group()
+    ec_grp.add_argument("--extra-config", action="append", help="Replace extra SSH config directives (repeatable).")
+    ec_grp.add_argument("--clear-extra-config", action="store_true", help="Clear all extra SSH config directives.")
+    p_upd.add_argument("--add-extra-config", action="append", help="Append extra SSH config directive (repeatable).")
+
+    # remove
+    p_rm = sub.add_parser("remove", aliases=("rm", "delete"), help="Delete a managed resource and remove its Host entry from SSH config.")
+    p_rm.add_argument("name", help="Managed resource name to delete.")
+    rm_grp = p_rm.add_mutually_exclusive_group()
+    rm_grp.add_argument(
+        "--archive-unused-keys",
+        action="store_true",
+        help="Archive any keys that are no longer used by any remaining resource.",
+    )
+    rm_grp.add_argument(
+        "--delete-unused-keys",
+        action="store_true",
+        help="Delete managed files for keys no longer used by any remaining resource.",
+    )
+
     # audit
     p_aud = sub.add_parser("audit", help="Audit keys against strength, permission, age, and policy rules.")
     p_aud.add_argument("name", nargs="?", help="Optional single resource to audit.")
@@ -2376,9 +2680,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_rot.add_argument("--no-passphrase", action="store_true", help="Generate without passphrase (not recommended).")
 
     # deploy
-    p_dep = sub.add_parser("deploy", help="Phase 1b: Install pending public key on an SSH host via the old key.")
+    p_dep = sub.add_parser(
+        "deploy",
+        help="Install active (bootstrap) or pending (rotation) public key(s) on an SSH host.",
+    )
     p_dep.add_argument("name", help="Resource name.")
     p_dep.add_argument("--key", help="Specific key name when resource has multiple keys.")
+    auth_grp = p_dep.add_mutually_exclusive_group()
+    auth_grp.add_argument(
+        "--auth-key",
+        help="Existing private key file to authenticate with (useful when migrating from unmanaged keys).",
+    )
+    auth_grp.add_argument(
+        "--default-auth",
+        action="store_true",
+        help="Authenticate using default SSH agent/keys/GSSAPI instead of the resource's active key.",
+    )
+    p_dep.add_argument(
+        "--interactive",
+        action="store_true",
+        help="Allow interactive SSH prompts (passphrase, password, or hardware touch) during deploy.",
+    )
+    p_dep.add_argument("--verify", action="store_true", help="Verify the deployed key immediately after installation.")
     p_dep.add_argument("--force", action="store_true", help="Attempt SSH deploy even if deploy_method is 'manual'.")
 
     # verify
@@ -2511,6 +2834,8 @@ def main(argv: list[str] | None = None) -> int:
             mgr.cmd_key_import(args)
         elif args.command == "key-list":
             mgr.cmd_key_list()
+        elif args.command in {"key-remove", "key-rm"}:
+            mgr.cmd_key_remove(args)
         elif args.command == "attach":
             mgr.cmd_attach(args)
         elif args.command == "detach":
@@ -2521,6 +2846,10 @@ def main(argv: list[str] | None = None) -> int:
             mgr.cmd_import(args)
         elif args.command == "list":
             mgr.cmd_list()
+        elif args.command in {"update", "edit", "mod"}:
+            mgr.cmd_update(args)
+        elif args.command in {"remove", "rm", "delete"}:
+            mgr.cmd_remove(args)
         elif args.command == "audit":
             return mgr.cmd_audit(args)
         elif args.command == "rotate":
