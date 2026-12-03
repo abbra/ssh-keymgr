@@ -496,6 +496,16 @@ def parse_ssh_probe_output(target: str, stderr: str) -> ProbeResult:
     return result
 
 
+def parse_openssh_version(remote_software: str | None) -> tuple[int, int] | None:
+    """Extract (major, minor) from an OpenSSH banner like 'OpenSSH_10.6' or 'OpenSSH_10.6p1'."""
+    if not remote_software:
+        return None
+    m = re.search(r"OpenSSH_(\d+)\.(\d+)", remote_software)
+    if not m:
+        return None
+    return int(m.group(1)), int(m.group(2))
+
+
 def evaluate_probe(
     probe: ProbeResult,
     policy: dict[str, Any],
@@ -602,6 +612,21 @@ def evaluate_probe(
             warnings.append(
                 "Server only advertises legacy SHA-1 ssh-rsa (no rsa-sha2-256/512); "
                 "server SSH software upgrade is strongly recommended."
+            )
+
+        openssh_ver = parse_openssh_version(probe.remote_software)
+        if (
+            openssh_ver is not None
+            and openssh_ver >= (10, 6)
+            and probe.server_sig_algs
+            and profile_status["pq-hybrid"]["verdict"] == "SERVER_UNSUPPORTED"
+        ):
+            recommendations.append(
+                f"Remote server is {probe.remote_software} (capable of pq-hybrid), but "
+                "'ssh-mldsa44-ed25519' is disabled in its active PubkeyAcceptedAlgorithms "
+                "(e.g., via system crypto-policies). Enable BEFORE 40-redhat-crypto-policies.conf / 50-redhat.conf "
+                "(OpenSSH is first-match-wins), e.g. in /etc/ssh/sshd_config.d/00-pq-hybrid.conf: "
+                "PubkeyAcceptedAlgorithms +ssh-mldsa44-ed25519,ssh-mldsa44-ed25519-cert"
             )
 
         if resource and best_software:
@@ -776,12 +801,19 @@ class KeyManager:
             # During rotation of any key, its pending (new) key is listed FIRST
             # so OpenSSH automatically prefers it as soon as the remote accepts
             # it, while active (old) key remains as a seamless fallback.
+            uses_pq_hybrid = False
             for kname in res.get("key_names", []):
                 kobj = keys_map.get(kname)
                 if not kobj:
                     continue
                 pending = kobj.get("pending_key")
                 active = kobj.get("active_key")
+                if (
+                    kobj.get("profile") == "pq-hybrid"
+                    or (active and active.get("profile") == "pq-hybrid")
+                    or (pending and pending.get("profile") == "pq-hybrid")
+                ):
+                    uses_pq_hybrid = True
                 if pending:
                     lines.append(
                         f"    # Rotation in progress for key '{kname}': new key tried first, old key as fallback"
@@ -793,6 +825,9 @@ class KeyManager:
                     lines.append(f"    IdentityFile {active['path']}")
                     if active.get("cert", {}).get("cert_path"):
                         lines.append(f"    CertificateFile {active['cert']['cert_path']}")
+
+            if uses_pq_hybrid:
+                lines.append("    PubkeyAcceptedAlgorithms +ssh-mldsa44-ed25519,ssh-mldsa44-ed25519-cert")
 
             for extra in res.get("extra_config", []):
                 lines.append(f"    {extra}")
@@ -1527,7 +1562,13 @@ class KeyManager:
             print(f"  - Verify '{rname}':    ssh-keymgr verify {rname} --key {kname}")
         print(f"  - Finalize rotation:  ssh-keymgr finalize {kname}")
 
-    def _ssh_base_args(self, res: dict[str, Any], identity_file: str) -> list[str]:
+    def _ssh_base_args(
+        self,
+        res: dict[str, Any],
+        identity_file: str,
+        *,
+        profile: str | None = None,
+    ) -> list[str]:
         cmd = [
             "ssh",
             "-i", identity_file,
@@ -1535,6 +1576,8 @@ class KeyManager:
             "-o", "BatchMode=yes",
             "-o", "ConnectTimeout=10",
         ]
+        if profile == "pq-hybrid":
+            cmd.extend(["-o", "PubkeyAcceptedAlgorithms=+ssh-mldsa44-ed25519,ssh-mldsa44-ed25519-cert"])
         if res.get("port") and int(res["port"]) != 22:
             cmd.extend(["-p", str(res["port"])])
         if res.get("proxy_jump"):
@@ -1592,7 +1635,7 @@ class KeyManager:
             raise KeyMgrError(f"Key '{kname}' has no key file to verify.")
 
         verify_cmd = getattr(args, "verify_cmd", None) or res.get("verify_cmd")
-        cmd = self._ssh_base_args(res, key_rec["path"])
+        cmd = self._ssh_base_args(res, key_rec["path"], profile=key_rec.get("profile"))
         if verify_cmd:
             cmd.extend(shlex.split(verify_cmd))
         else:
