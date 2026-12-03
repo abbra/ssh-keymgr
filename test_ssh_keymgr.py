@@ -658,6 +658,57 @@ class TestSSHKeyMgr(unittest.TestCase):
         self.assertEqual(r_bad.returncode, 2)
         self.assertIn("not supported by preset 'codeberg'", r_bad.stderr)
 
+    def test_shell_completion_scripts_and_dynamic_candidates(self) -> None:
+        # 1. Verify bash, zsh, and fish completion script generation + bash syntax check
+        for shell, marker in (
+            ("bash", "complete -F _ssh_keymgr_completions ssh-keymgr"),
+            ("zsh", "#compdef ssh-keymgr"),
+            ("fish", "complete -c ssh-keymgr"),
+        ):
+            r = self.run_cli("completion", shell)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn(marker, r.stdout)
+            if shell == "bash":
+                chk = subprocess.run(["bash", "-n"], input=r.stdout, text=True, capture_output=True)
+                self.assertEqual(chk.returncode, 0, chk.stderr)
+
+        # 2. Populate inventory with a CA, two reusable keys, and a resource
+        self.assertEqual(self.run_cli("ca-init", "corp-ca", "--no-passphrase").returncode, 0)
+        self.assertEqual(self.run_cli("key-add", "k-one", "--no-passphrase").returncode, 0)
+        self.assertEqual(self.run_cli("key-add", "k-two", "--no-passphrase").returncode, 0)
+        self.assertEqual(
+            self.run_cli("add", "srv-alpha", "--hostname", "alpha.example", "--key", "k-one").returncode,
+            0,
+        )
+
+        # Subcommand completion
+        c_sub = self.run_cli("_complete", "--cword", "1", "--", "ssh-keymgr", "ca-")
+        self.assertEqual(c_sub.returncode, 0, c_sub.stderr)
+        self.assertIn("ca-init", c_sub.stdout.splitlines())
+        self.assertNotIn("_complete", c_sub.stdout.splitlines())
+
+        # Option value choices (--preset)
+        c_pre = self.run_cli("_complete", "--cword", "3", "--", "ssh-keymgr", "add", "--preset", "co")
+        self.assertEqual(c_pre.stdout.splitlines(), ["codeberg"])
+
+        # File path sentinel (--auth-key)
+        c_file = self.run_cli("_complete", "--cword", "3", "--", "ssh-keymgr", "deploy", "--auth-key", "")
+        self.assertEqual(c_file.stdout.splitlines(), ["__FILE__"])
+
+        # Dynamic resource completion for deploy
+        c_res = self.run_cli("_complete", "--cword", "2", "--", "ssh-keymgr", "deploy", "srv")
+        self.assertEqual(c_res.stdout.splitlines(), ["srv-alpha"])
+
+        # Dynamic attached-only key completion for detach
+        c_det = self.run_cli("_complete", "--cword", "3", "--", "ssh-keymgr", "detach", "srv-alpha", "")
+        self.assertEqual(c_det.stdout.splitlines(), ["k-one"])
+
+        # Dynamic CA + key/resource completion for cert-sign
+        c_ca = self.run_cli("_complete", "--cword", "2", "--", "ssh-keymgr", "cert-sign", "")
+        self.assertEqual(c_ca.stdout.splitlines(), ["corp-ca"])
+        c_tgt = self.run_cli("_complete", "--cword", "3", "--", "ssh-keymgr", "cert-sign", "corp-ca", "k-")
+        self.assertEqual(c_tgt.stdout.splitlines(), ["k-one", "k-two"])
+
 
 if __name__ == "__main__":
     unittest.main()
