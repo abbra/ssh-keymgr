@@ -116,6 +116,19 @@ attributeTypes: ( 1.3.6.1.4.1.99999.100.1.15
   EQUALITY caseIgnoreIA5Match
   SYNTAX 1.3.6.1.4.1.1466.115.121.1.26
   X-ORIGIN 'IPA user SSH resource plugin' )
+attributeTypes: ( 1.3.6.1.4.1.99999.100.1.16
+  NAME 'ipaSshResourceForcedCommand'
+  DESC 'Forced command restriction applied to SSH key(s) on this resource'
+  EQUALITY caseExactIA5Match
+  SYNTAX 1.3.6.1.4.1.1466.115.121.1.26
+  SINGLE-VALUE
+  X-ORIGIN 'IPA user SSH resource plugin' )
+attributeTypes: ( 1.3.6.1.4.1.99999.100.1.17
+  NAME 'ipaSshResourceKeyOptions'
+  DESC 'OpenSSH authorized_keys options (global or per-key "<keyname>:<options>")'
+  EQUALITY caseExactIA5Match
+  SYNTAX 1.3.6.1.4.1.1466.115.121.1.26
+  X-ORIGIN 'IPA user SSH resource plugin' )
 attributeTypes: ( 1.3.6.1.4.1.99999.100.1.20
   NAME 'ipaSshKeyOwner'
   DESC 'DN of the IPA user who owns this reusable SSH key entry'
@@ -229,6 +242,27 @@ attributeTypes: ( 1.3.6.1.4.1.99999.100.1.35
   SYNTAX 1.3.6.1.4.1.1466.115.121.1.7
   SINGLE-VALUE
   X-ORIGIN 'IPA user SSH resource plugin' )
+attributeTypes: ( 1.3.6.1.4.1.99999.100.1.36
+  NAME 'ipaSshKeyStorage'
+  DESC 'Backing storage for a reusable SSH key (file or pkcs11)'
+  EQUALITY caseIgnoreIA5Match
+  SYNTAX 1.3.6.1.4.1.1466.115.121.1.26
+  SINGLE-VALUE
+  X-ORIGIN 'IPA user SSH resource plugin' )
+attributeTypes: ( 1.3.6.1.4.1.99999.100.1.37
+  NAME 'ipaSshKeyPkcs11Provider'
+  DESC 'PKCS#11 shared library path for smartcard/token-backed SSH keys'
+  EQUALITY caseExactIA5Match
+  SYNTAX 1.3.6.1.4.1.1466.115.121.1.26
+  SINGLE-VALUE
+  X-ORIGIN 'IPA user SSH resource plugin' )
+attributeTypes: ( 1.3.6.1.4.1.99999.100.1.38
+  NAME 'ipaSshKeyPkcs11Uri'
+  DESC 'RFC 7512 PKCS#11 URI identifying the token key object'
+  EQUALITY caseExactIA5Match
+  SYNTAX 1.3.6.1.4.1.1466.115.121.1.26
+  SINGLE-VALUE
+  X-ORIGIN 'IPA user SSH resource plugin' )
 #
 # ObjectClasses
 #
@@ -239,6 +273,7 @@ objectClasses: ( 1.3.6.1.4.1.99999.100.2.1
   STRUCTURAL
   MUST ( cn $ ipaSshResourceOwner $ ipaSshResourceHost )
   MAY ( description $ ipaSshResourcePreset $ ipaSshResourceKeyRef $
+        ipaSshResourceForcedCommand $ ipaSshResourceKeyOptions $
         ipaSshResourceUser $ ipaSshResourcePort $ ipaSshResourceProxyJump $
         ipaSshResourceProfile $ ipaSshResourceDeployMethod $
         ipaSshResourceActivePubKey $ ipaSshResourceActiveKeyCreated $
@@ -252,6 +287,7 @@ objectClasses: ( 1.3.6.1.4.1.99999.100.2.2
   STRUCTURAL
   MUST ( cn $ ipaSshKeyOwner )
   MAY ( description $ ipaSshKeyProfile $ ipaSshKeySyncIpa $
+        ipaSshKeyStorage $ ipaSshKeyPkcs11Provider $ ipaSshKeyPkcs11Uri $
         ipaSshKeyActivePubKey $ ipaSshKeyActiveKeyCreated $
         ipaSshKeyPendingPubKey $ ipaSshKeyPendingKeyCreated $
         ipaSshKeyRetiredKeyFp $ ipaSshKeyCert $ ipaSshKeyCertCA $
