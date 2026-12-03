@@ -522,6 +522,142 @@ class TestSSHKeyMgr(unittest.TestCase):
         ca_one = self.run_cli("ca-pubkey", "corp-user-ca", "--all-active")
         self.assertEqual(len([ln for ln in ca_one.stdout.splitlines() if ln.strip()]), 1)
 
+    def test_bootstrap_deploy_without_rotation(self) -> None:
+        # Create two reusable keys and attach both to a new SSH host (no rotation!)
+        self.assertEqual(self.run_cli("key-add", "k-main", "--no-passphrase").returncode, 0)
+        self.assertEqual(self.run_cli("key-add", "k-bak", "--no-passphrase").returncode, 0)
+        r_add = self.run_cli(
+            "add", "new-srv",
+            "--hostname", "srv.example.com",
+            "--user", "ops",
+            "--key", "k-main",
+            "--key", "k-bak",
+        )
+        self.assertEqual(r_add.returncode, 0, r_add.stderr)
+
+        # Create an unmanaged legacy key outside ssh-keymgr
+        old_key = Path(self.tmpdir.name) / "old_unmanaged_id"
+        old_key.write_text("dummy", encoding="utf-8")
+
+        recorded: list[tuple[list[str], str | None]] = []
+
+        def fake_run_cmd(cmd, *, capture=True, check=True, input_text=None):
+            recorded.append((list(cmd), input_text))
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        # 1. Default auth bootstrap (multi-key deploys BOTH active keys with IdentitiesOnly=no)
+        with mock.patch.object(ssh_keymgr, "run_cmd", side_effect=fake_run_cmd):
+            rc = ssh_keymgr.main(["--base-dir", str(self.base_dir), "deploy", "new-srv"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(recorded), 2)
+        for cmd, inp in recorded:
+            self.assertIn("IdentitiesOnly=no", cmd)
+            self.assertNotIn("-i", cmd)
+            self.assertIn("BatchMode=yes", cmd)
+            self.assertIsNotNone(inp)
+            self.assertTrue(inp.startswith("ssh-ed25519 "))
+
+        # 2. Explicit --auth-key + --interactive on a single key
+        recorded.clear()
+        with mock.patch.object(ssh_keymgr, "run_cmd", side_effect=fake_run_cmd):
+            rc2 = ssh_keymgr.main([
+                "--base-dir", str(self.base_dir),
+                "deploy", "new-srv",
+                "--key", "k-main",
+                "--auth-key", str(old_key),
+                "--interactive",
+            ])
+        self.assertEqual(rc2, 0)
+        self.assertEqual(len(recorded), 1)
+        cmd2, _ = recorded[0]
+        self.assertIn("-i", cmd2)
+        self.assertIn(str(old_key.resolve()), cmd2)
+        self.assertIn("IdentitiesOnly=yes", cmd2)
+        self.assertNotIn("BatchMode=yes", cmd2)
+
+    def test_remove_resource_and_key_remove(self) -> None:
+        # Shared key used by two resources + dedicated key on one resource
+        self.assertEqual(self.run_cli("key-add", "shared-k", "--no-passphrase").returncode, 0)
+        self.assertEqual(
+            self.run_cli("add", "srv-a", "--hostname", "a.example", "--key", "shared-k").returncode,
+            0,
+        )
+        self.assertEqual(
+            self.run_cli("add", "srv-b", "--hostname", "b.example", "--key", "shared-k").returncode,
+            0,
+        )
+        self.assertEqual(
+            self.run_cli("add", "srv-c", "--hostname", "c.example", "--no-passphrase").returncode,
+            0,
+        )
+
+        # Removing srv-a keeps shared-k intact because srv-b still uses it
+        r_rma = self.run_cli("remove", "srv-a", "--archive-unused-keys")
+        self.assertEqual(r_rma.returncode, 0, r_rma.stderr)
+        self.assertIn("Kept shared key 'shared-k'", r_rma.stdout)
+        cfg = (self.base_dir / "ssh_config").read_text(encoding="utf-8")
+        self.assertNotIn("Host srv-a", cfg)
+        self.assertIn("Host srv-b", cfg)
+
+        # key-remove refuses while srv-b still uses shared-k
+        r_kr_fail = self.run_cli("key-remove", "shared-k")
+        self.assertEqual(r_kr_fail.returncode, 2)
+        self.assertIn("still attached", r_kr_fail.stderr)
+
+        # Removing srv-c with --archive-unused-keys archives its dedicated key
+        inv_before = json.loads((self.base_dir / "inventory.json").read_text(encoding="utf-8"))
+        c_key_name = Path(inv_before["keys"]["srv-c"]["active_key"]["path"]).name
+        r_rmc = self.run_cli("delete", "srv-c", "--archive-unused-keys")
+        self.assertEqual(r_rmc.returncode, 0, r_rmc.stderr)
+        self.assertTrue((self.base_dir / "archive" / f"removed_{c_key_name}").exists())
+
+        # Remove srv-b (default keeps unused key), then key-remove --delete-files deletes it
+        self.assertEqual(self.run_cli("rm", "srv-b").returncode, 0)
+        inv_mid = json.loads((self.base_dir / "inventory.json").read_text(encoding="utf-8"))
+        shared_path = Path(inv_mid["keys"]["shared-k"]["active_key"]["path"])
+        self.assertTrue(shared_path.exists())
+
+        r_kr_ok = self.run_cli("key-remove", "shared-k", "--delete-files")
+        self.assertEqual(r_kr_ok.returncode, 0, r_kr_ok.stderr)
+        self.assertFalse(shared_path.exists())
+
+    def test_update_resource_properties(self) -> None:
+        self.assertEqual(
+            self.run_cli("add", "app-srv", "--hostname", "old.example", "--user", "alice", "--no-passphrase").returncode,
+            0,
+        )
+
+        # Update hostname, user, port, proxy-jump, deploy-method, and extra-config
+        r_upd = self.run_cli(
+            "update", "app-srv",
+            "--hostname", "new.example",
+            "--user", "deploy",
+            "--port", "2222",
+            "--proxy-jump", "bastion.example",
+            "--deploy-method", "manual",
+            "--add-extra-config", "ForwardAgent no",
+        )
+        self.assertEqual(r_upd.returncode, 0, r_upd.stderr)
+
+        cfg = (self.base_dir / "ssh_config").read_text(encoding="utf-8")
+        self.assertIn("HostName new.example", cfg)
+        self.assertIn("User deploy", cfg)
+        self.assertIn("Port 2222", cfg)
+        self.assertIn("ProxyJump bastion.example", cfg)
+        self.assertIn("ForwardAgent no", cfg)
+
+        # Clear proxy-jump and extra-config via alias 'edit'
+        r_clr = self.run_cli("edit", "app-srv", "--proxy-jump", "", "--clear-extra-config")
+        self.assertEqual(r_clr.returncode, 0, r_clr.stderr)
+        cfg2 = (self.base_dir / "ssh_config").read_text(encoding="utf-8")
+        self.assertNotIn("ProxyJump", cfg2)
+        self.assertNotIn("ForwardAgent", cfg2)
+
+        # Reject incompatible preset/profile combination
+        r_bad = self.run_cli("update", "app-srv", "--preset", "codeberg", "--profile", "pq-hybrid")
+        self.assertEqual(r_bad.returncode, 2)
+        self.assertIn("not supported by preset 'codeberg'", r_bad.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
