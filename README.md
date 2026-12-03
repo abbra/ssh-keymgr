@@ -60,8 +60,17 @@ eval "$(./ssh-keymgr completion zsh)"
 # Push the newly created key to the host without importing old keys:
 #   - using your existing ssh-agent / default keys / GSSAPI:
 ./ssh-keymgr deploy prod-app --verify
-#   - or using a specific existing unmanaged private key (add --interactive if it has a passphrase):
+# Push using a specific unmanaged legacy key (prompting for passphrase if needed)
 ./ssh-keymgr deploy prod-app --auth-key ~/.ssh/id_rsa_old --interactive --verify
+
+# Restrict a specific key on a resource to a single forced command (+ source CIDR)
+# Automatically prepends `restrict,from="...",command="..."` on deploy/pubkey and
+# embeds `force-command` / `source-address` when signing with `cert-sign`:
+./ssh-keymgr update prod-app \
+  --restrict-key work-backup \
+  --forced-command '/usr/local/bin/run-backup' \
+  --from-hosts '10.0.0.0/8'
+./ssh-keymgr deploy prod-app --key work-backup --verify
 
 # Create reusable keys (e.g. primary + backup) and reuse them across multiple resources
 ./ssh-keymgr key-add work-primary --profile ed25519-sk
@@ -166,7 +175,34 @@ Manage local user/host SSH CAs with zero-downtime dual-CA rotation, short-lived 
 ./ssh-keymgr ca-finalize corp-user-ca
 ```
 
-### 5. Update global recommendations
+### 5. PKCS#11 smartcards & hardware tokens
+
+Use hardware smartcards (OpenSC, YubiKey PIV, Nitrokey, HSMs, or Kryoptic softtokens) without ever exporting private keys:
+
+```bash
+# List SSH-compatible keys exposed by a PKCS#11 module
+./ssh-keymgr pkcs11-list --provider /usr/lib64/pkcs11/opensc-pkcs11.so
+
+# Generate a new Ed25519 keypair directly on the token and register it
+./ssh-keymgr pkcs11-keygen card-main \
+  --provider /usr/lib64/pkcs11/opensc-pkcs11.so \
+  --key-type ed25519
+
+# Or import an existing token key by index or label/fingerprint match
+./ssh-keymgr pkcs11-import card-backup \
+  --provider /usr/lib64/pkcs11/opensc-pkcs11.so \
+  --match "PIV AUTH"
+
+# Attach to a resource (automatically emits PKCS11Provider + IdentityFile <pub>)
+./ssh-keymgr add prod-bastion --hostname bastion.example.com --user ops --key card-main
+
+# Or zero-downtime upgrade an existing software key to a PKCS#11 token key
+./ssh-keymgr rotate prod-app \
+  --pkcs11-provider /usr/lib64/pkcs11/opensc-pkcs11.so \
+  --pkcs11-index 1
+```
+
+### 6. Update global recommendations
 
 When recommendations evolve (for example, moving your default from `ed25519` to `pq-hybrid` or shortening rotation intervals):
 
@@ -185,6 +221,7 @@ When recommendations evolve (for example, moving your default from `ed25519` to 
 | `key-add` / `key-import` | Create or import a standalone reusable named key |
 | `key-list` | List all reusable keys, rotation state, and which resources use them |
 | `key-remove` | Remove a reusable key (archives managed files by default, or `--delete-files`) |
+| `pkcs11-list` / `pkcs11-import` / `pkcs11-keygen` | Enumerate, import, or generate keys on PKCS#11 smartcards/tokens |
 | `attach` / `detach` | Attach or detach reusable keys on a resource |
 | `add` / `import` | Register a resource (dedicated key or reusing `--key`, optional `--preset`) |
 | `list` / `update` / `remove` | List, modify properties of, or delete managed resources |
