@@ -39,12 +39,13 @@ class TestSSHKeyMgr(unittest.TestCase):
     def tearDown(self) -> None:
         self.tmpdir.cleanup()
 
-    def run_cli(self, *args: str) -> subprocess.CompletedProcess[str]:
+    def run_cli(self, *args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             [str(SCRIPT_PATH), "--base-dir", str(self.base_dir), *args],
             text=True,
             capture_output=True,
             check=False,
+            env=env,
         )
 
     def test_add_list_audit_ed25519(self) -> None:
@@ -708,6 +709,209 @@ class TestSSHKeyMgr(unittest.TestCase):
         self.assertEqual(c_ca.stdout.splitlines(), ["corp-ca"])
         c_tgt = self.run_cli("_complete", "--cword", "3", "--", "ssh-keymgr", "cert-sign", "corp-ca", "k-")
         self.assertEqual(c_tgt.stdout.splitlines(), ["k-one", "k-two"])
+
+    def test_pkcs11_kryoptic_softtoken_end_to_end(self) -> None:
+        kryoptic_so = Path("/usr/lib64/pkcs11/libkryoptic_pkcs11.so")
+        if not kryoptic_so.is_file():
+            self.skipTest("Kryoptic PKCS#11 module not installed")
+
+        # Initialize an isolated Kryoptic SQLite softtoken in self.tmpdir
+        tok_dir = Path(self.tmpdir.name) / "kryoptic"
+        tok_dir.mkdir(mode=0o700)
+        conf_path = tok_dir / "kryoptic.conf"
+        db_path = tok_dir / "token.sql"
+        conf_path.write_text(
+            f'[[slots]]\nslot = 1\ndbtype = "sqlite"\ndbargs = "{db_path}"\n',
+            encoding="utf-8",
+        )
+        p11_env = dict(os.environ, KRYOPTIC_CONF=str(conf_path))
+
+        subprocess.run(
+            [
+                "pkcs11-tool", "--module", str(kryoptic_so),
+                "--slot", "1", "--init-token", "--label", "testtok", "--so-pin", "12345678",
+            ],
+            env=p11_env,
+            check=True,
+            capture_output=True,
+        )
+        subprocess.run(
+            [
+                "pkcs11-tool", "--module", str(kryoptic_so),
+                "--slot", "1", "--login", "--so-pin", "12345678", "--init-pin", "--pin", "123456",
+            ],
+            env=p11_env,
+            check=True,
+            capture_output=True,
+        )
+
+        # 1. Generate an Ed25519 keypair on Kryoptic via ssh-keymgr pkcs11-keygen
+        r_kg = self.run_cli(
+            "pkcs11-keygen", "card-ed",
+            "--provider", str(kryoptic_so),
+            "--slot", "1",
+            "--key-type", "ed25519",
+            "--label", "card-ed",
+            "--id", "01",
+            "--pin", "123456",
+            env=p11_env,
+        )
+        self.assertEqual(r_kg.returncode, 0, r_kg.stderr)
+        self.assertIn("Generated and registered PKCS#11 key 'card-ed'", r_kg.stdout)
+
+        # Generate a second key on Kryoptic directly and test pkcs11-list + pkcs11-import
+        subprocess.run(
+            [
+                "pkcs11-tool", "--module", str(kryoptic_so),
+                "--slot", "1", "--login", "--pin", "123456",
+                "--keypairgen", "--key-type", "EC:edwards25519", "--label", "card-backup", "--id", "02",
+            ],
+            env=p11_env,
+            check=True,
+            capture_output=True,
+        )
+        r_list = self.run_cli("pkcs11-list", "--provider", str(kryoptic_so), env=p11_env)
+        self.assertEqual(r_list.returncode, 0, r_list.stderr)
+        self.assertIn("card-ed", r_list.stdout)
+        self.assertIn("card-backup", r_list.stdout)
+
+        r_imp = self.run_cli(
+            "pkcs11-import", "card-bak",
+            "--provider", str(kryoptic_so),
+            "--match", "card-backup",
+            env=p11_env,
+        )
+        self.assertEqual(r_imp.returncode, 0, r_imp.stderr)
+
+        # 2. Attach PKCS#11 key to a resource and check ssh_config & audit
+        r_add = self.run_cli(
+            "add", "smartcard-srv",
+            "--hostname", "sc.example.com",
+            "--user", "ops",
+            "--key", "card-ed",
+            env=p11_env,
+        )
+        self.assertEqual(r_add.returncode, 0, r_add.stderr)
+
+        inv = json.loads((self.base_dir / "inventory.json").read_text(encoding="utf-8"))
+        card_pub_path = inv["keys"]["card-ed"]["active_key"]["pub_path"]
+        self.assertEqual(inv["keys"]["card-ed"]["active_key"]["storage"], "pkcs11")
+
+        cfg = (self.base_dir / "ssh_config").read_text(encoding="utf-8")
+        self.assertIn(f"PKCS11Provider {kryoptic_so.resolve()}", cfg)
+        self.assertIn(f"IdentityFile {card_pub_path}", cfg)
+
+        # Audit passes cleanly (no false passphrase/0600 warnings for hardware token key)
+        r_aud = self.run_cli("audit", "smartcard-srv", env=p11_env)
+        self.assertEqual(r_aud.returncode, 0, r_aud.stdout + r_aud.stderr)
+        self.assertIn("[OK]    smartcard-srv", r_aud.stdout)
+
+        # 3. Sign the PKCS#11 key with a managed SSH CA
+        self.assertEqual(self.run_cli("ca-init", "sc-ca", "--no-passphrase", env=p11_env).returncode, 0)
+        r_sign = self.run_cli(
+            "cert-sign", "sc-ca", "smartcard-srv",
+            "--principals", "ops",
+            "--validity", "+48h",
+            env=p11_env,
+        )
+        self.assertEqual(r_sign.returncode, 0, r_sign.stderr)
+        cfg_cert = (self.base_dir / "ssh_config").read_text(encoding="utf-8")
+        self.assertIn("CertificateFile ", cfg_cert)
+
+        # 4. Zero-downtime rotation from a software key to a PKCS#11 key
+        self.assertEqual(
+            self.run_cli("add", "sw-srv", "--hostname", "sw.example.com", "--no-passphrase", env=p11_env).returncode,
+            0,
+        )
+        r_rot = self.run_cli(
+            "rotate", "sw-srv",
+            "--pkcs11-provider", str(kryoptic_so),
+            "--pkcs11-match", "card-backup",
+            env=p11_env,
+        )
+        self.assertEqual(r_rot.returncode, 0, r_rot.stderr)
+        cfg_rot = (self.base_dir / "ssh_config").read_text(encoding="utf-8")
+        self.assertEqual(cfg_rot.count(f"PKCS11Provider {kryoptic_so.resolve()}"), 2)
+
+        r_fin = self.run_cli("finalize", "sw-srv", env=p11_env)
+        self.assertEqual(r_fin.returncode, 0, r_fin.stderr)
+        inv_after = json.loads((self.base_dir / "inventory.json").read_text(encoding="utf-8"))
+        self.assertEqual(inv_after["keys"]["sw-srv"]["active_key"]["storage"], "pkcs11")
+
+    def test_per_key_forced_command_restrictions(self) -> None:
+        self.assertEqual(self.run_cli("key-add", "admin-k", "--no-passphrase").returncode, 0)
+        self.assertEqual(self.run_cli("key-add", "backup-k", "--no-passphrase").returncode, 0)
+        self.assertEqual(
+            self.run_cli(
+                "add", "bak-srv",
+                "--hostname", "bak.example.com",
+                "--user", "ops",
+                "--key", "admin-k",
+                "--key", "backup-k",
+                "--restrict-key", "backup-k",
+                "--forced-command", "/usr/local/bin/run-backup --mode \"inc\"",
+                "--from-hosts", "10.0.0.0/8",
+            ).returncode,
+            0,
+        )
+
+        # pubkey shows restricted line for backup-k, bare key with --raw, and bare key for admin-k
+        pk_bak = self.run_cli("pubkey", "bak-srv", "--key", "backup-k")
+        self.assertEqual(pk_bak.returncode, 0, pk_bak.stderr)
+        self.assertTrue(
+            pk_bak.stdout.startswith(
+                'restrict,from="10.0.0.0/8",command="/usr/local/bin/run-backup --mode \\"inc\\"" ssh-ed25519 '
+            ),
+            pk_bak.stdout,
+        )
+
+        pk_raw = self.run_cli("pubkey", "bak-srv", "--key", "backup-k", "--raw")
+        self.assertTrue(pk_raw.stdout.startswith("ssh-ed25519 "))
+
+        pk_adm = self.run_cli("pubkey", "bak-srv", "--key", "admin-k")
+        self.assertTrue(pk_adm.stdout.startswith("ssh-ed25519 "))
+
+        # deploy sends restricted line for backup-k and unrestricted for admin-k
+        sent: list[str] = []
+
+        def fake_run_cmd(cmd, *, capture=True, check=True, input_text=None):
+            if input_text:
+                sent.append(input_text.strip())
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with mock.patch.object(ssh_keymgr, "run_cmd", side_effect=fake_run_cmd):
+            rc = ssh_keymgr.main(["--base-dir", str(self.base_dir), "deploy", "bak-srv"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(sent), 2)
+        self.assertTrue(sent[0].startswith("ssh-ed25519 "))
+        self.assertTrue(sent[1].startswith('restrict,from="10.0.0.0/8",command='))
+
+        # cert-sign automatically embeds force-command and source-address into OpenSSH certificate
+        self.assertEqual(self.run_cli("ca-init", "bak-ca", "--no-passphrase").returncode, 0)
+        r_sign = self.run_cli(
+            "cert-sign", "bak-ca", "bak-srv",
+            "--key", "backup-k",
+            "--principals", "ops",
+            "--validity", "+48h",
+        )
+        self.assertEqual(r_sign.returncode, 0, r_sign.stderr)
+        r_show = self.run_cli("cert-show", "bak-srv", "--key", "backup-k")
+        self.assertIn("force-command /usr/local/bin/run-backup", r_show.stdout)
+        self.assertIn("source-address 10.0.0.0/8", r_show.stdout)
+
+        # Updating with --no-restrict triggers audit warning
+        self.assertEqual(
+            self.run_cli(
+                "update", "bak-srv",
+                "--restrict-key", "backup-k",
+                "--forced-command", "/usr/local/bin/run-backup",
+                "--no-restrict",
+            ).returncode,
+            0,
+        )
+        aud = self.run_cli("audit", "bak-srv")
+        self.assertEqual(aud.returncode, 1)
+        self.assertIn("without 'restrict' or 'no-port-forwarding'", aud.stdout)
 
 
 if __name__ == "__main__":
