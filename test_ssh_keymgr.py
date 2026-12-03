@@ -21,7 +21,7 @@ SCRIPT_PATH = Path(__file__).resolve().parent / "ssh-keymgr"
 class TestSSHKeyMgr(unittest.TestCase):
     def setUp(self) -> None:
         self.tmpdir = tempfile.TemporaryDirectory()
-        self.base_dir = Path(self.tmpdir.name) / "keymgr"
+        self.base_dir = Path(self.tmpdir.name).resolve() / "keymgr"
 
     def tearDown(self) -> None:
         self.tmpdir.cleanup()
@@ -296,7 +296,10 @@ class TestSSHKeyMgr(unittest.TestCase):
             ext_info_received=True,
         )
         buf = io.StringIO()
-        with mock.patch.object(ssh_keymgr.KeyManager, "run_ssh_probe", return_value=fake_probe), contextlib.redirect_stdout(buf):
+        supported_types = {profile.query_name for profile in ssh_keymgr.PROFILES.values()}
+        with mock.patch.object(ssh_keymgr, "supported_key_types", return_value=supported_types), \
+                mock.patch.object(ssh_keymgr.KeyManager, "run_ssh_probe", return_value=fake_probe), \
+                contextlib.redirect_stdout(buf):
             rc = ssh_keymgr.main(["--base-dir", str(self.base_dir), "probe", "app-srv", "--json"])
 
         self.assertEqual(rc, 0)
@@ -340,7 +343,10 @@ class TestSSHKeyMgr(unittest.TestCase):
             ext_info_received=False,
         )
         buf = io.StringIO()
-        with mock.patch.object(ssh_keymgr.KeyManager, "run_ssh_probe", return_value=codeberg_probe), contextlib.redirect_stdout(buf):
+        supported_types = {profile.query_name for profile in ssh_keymgr.PROFILES.values()}
+        with mock.patch.object(ssh_keymgr, "supported_key_types", return_value=supported_types), \
+                mock.patch.object(ssh_keymgr.KeyManager, "run_ssh_probe", return_value=codeberg_probe), \
+                contextlib.redirect_stdout(buf):
             rc = ssh_keymgr.main(["--base-dir", str(self.base_dir), "probe", "my-codeberg", "--json"])
 
         self.assertEqual(rc, 0)
@@ -488,7 +494,7 @@ class TestSSHKeyMgr(unittest.TestCase):
         r_exp = self.run_cli(
             "cert-sign", "corp-user-ca", "prod-bastion",
             "--principals", "alice",
-            "--validity", "-2h:-1h",
+            "--validity=-2h:-1h",
         )
         self.assertEqual(r_exp.returncode, 0, r_exp.stderr)
         aud_exp = self.run_cli("audit", "prod-bastion")
