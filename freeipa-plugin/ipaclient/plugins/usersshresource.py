@@ -9,11 +9,10 @@
 # Drop into: /usr/lib/python3.*/site-packages/ipaclient/plugins/usersshresource.py
 #
 
-from __future__ import annotations
-
 import re
 import subprocess
 from pathlib import Path
+from typing import Optional, Tuple
 
 from ipaclient.frontend import MethodOverride
 from ipalib.plugable import Registry
@@ -21,7 +20,7 @@ from ipalib.plugable import Registry
 register = Registry()
 
 
-def _maybe_read_pubkey_file(value: str | None) -> str | None:
+def _maybe_read_pubkey_file(value: Optional[str]) -> Optional[str]:
     """If value points to an existing local .pub file, read its contents."""
     if not value:
         return value
@@ -31,12 +30,13 @@ def _maybe_read_pubkey_file(value: str | None) -> str | None:
     return value
 
 
-def _extract_pkcs11_pubkey(provider: str, selector: str) -> tuple[str, str]:
+def _extract_pkcs11_pubkey(provider: str, selector: str) -> Tuple[str, str]:
     """Extract (pubkey_line, pkcs11_uri) from a local PKCS#11 token via `ssh-keygen -D`."""
     proc = subprocess.run(
         ["ssh-keygen", "-D", str(Path(provider).expanduser().resolve())],
-        text=True,
-        capture_output=True,
+        universal_newlines=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         check=False,
     )
     if proc.returncode != 0:
@@ -47,7 +47,7 @@ def _extract_pkcs11_pubkey(provider: str, selector: str) -> tuple[str, str]:
     if not lines:
         raise ValueError(f"No SSH public keys found on PKCS#11 provider '{provider}'.")
 
-    chosen: str | None = None
+    chosen: Optional[str] = None
     if selector.isdigit():
         idx = int(selector)
         if 1 <= idx <= len(lines):
@@ -72,7 +72,7 @@ def _extract_pkcs11_pubkey(provider: str, selector: str) -> tuple[str, str]:
     return chosen, (m_uri.group(1) if m_uri else "")
 
 
-def _resolve_key_input(value: str | None, options: dict) -> str | None:
+def _resolve_key_input(value: Optional[str], options: dict) -> Optional[str]:
     """Resolve raw key text, local .pub file path, or pkcs11:<selector>."""
     if not value:
         return value

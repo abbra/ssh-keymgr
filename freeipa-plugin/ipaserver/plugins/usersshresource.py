@@ -8,15 +8,12 @@
 # Drop into: /usr/lib/python3.*/site-packages/ipaserver/plugins/usersshresource.py
 #
 
-from __future__ import annotations
-
 import base64
-import dataclasses
 import datetime as dt
 import hashlib
 import re
 import struct
-from typing import Any
+from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple, Union
 
 from ipalib import Command, errors, output
 from ipalib.parameters import Bool, Int, Str, StrEnum
@@ -76,7 +73,7 @@ register = Registry()
 # Policy Constants & Cryptographic Validation Helpers
 # ---------------------------------------------------------------------------
 
-PROFILE_KEY_TYPES: dict[str, tuple[str, ...]] = {
+PROFILE_KEY_TYPES: Dict[str, Tuple[str, ...]] = {
     "ed25519": ("ssh-ed25519",),
     "ed25519-sk": ("sk-ssh-ed25519@openssh.com",),
     "pq-hybrid": ("ssh-mldsa44-ed25519",),
@@ -90,22 +87,21 @@ RESOURCE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 SINGLE_LINE_RE = re.compile(r"^[^\r\n]+$")
 
 
-@dataclasses.dataclass(frozen=True)
-class ResourcePreset:
+class ResourcePreset(NamedTuple):
     name: str
     display_name: str
-    hostnames: tuple[str, ...]
+    hostnames: Tuple[str, ...]
     default_user: str
     default_port: int
     deploy_method: str
-    supported_profiles: tuple[str, ...]
+    supported_profiles: Tuple[str, ...]
     recommended_profile: str
     keys_ui_url: str
     docs_url: str
     notes: str
 
 
-RESOURCE_PRESETS: dict[str, ResourcePreset] = {
+RESOURCE_PRESETS: Dict[str, ResourcePreset] = {
     "codeberg": ResourcePreset(
         name="codeberg",
         display_name="Codeberg (Forgejo)",
@@ -187,7 +183,7 @@ RESOURCE_PRESETS: dict[str, ResourcePreset] = {
 }
 
 
-def resolve_preset(preset_name: str | None = None, hostname: str | None = None) -> ResourcePreset | None:
+def resolve_preset(preset_name: Optional[str] = None, hostname: Optional[str] = None) -> Optional[ResourcePreset]:
     """Resolve a ResourcePreset explicitly by name or implicitly by known hostname."""
     if preset_name:
         if preset_name not in RESOURCE_PRESETS:
@@ -203,7 +199,7 @@ def resolve_preset(preset_name: str | None = None, hostname: str | None = None) 
     return None
 
 
-def validate_profile_for_preset(profile: str, preset: ResourcePreset | None) -> None:
+def validate_profile_for_preset(profile: str, preset: Optional[ResourcePreset]) -> None:
     """Ensure the chosen key profile is supported by the matched forge preset."""
     if preset and profile not in preset.supported_profiles:
         raise ValueError(
@@ -216,7 +212,7 @@ def utc_now() -> dt.datetime:
     return dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
 
 
-def _read_ssh_string(buf: bytes, offset: int) -> tuple[bytes, int]:
+def _read_ssh_string(buf: bytes, offset: int) -> Tuple[bytes, int]:
     if offset + 4 > len(buf):
         raise ValueError("Truncated SSH key blob")
     (length,) = struct.unpack(">I", buf[offset : offset + 4])
@@ -226,7 +222,7 @@ def _read_ssh_string(buf: bytes, offset: int) -> tuple[bytes, int]:
     return buf[offset : offset + length], offset + length
 
 
-def _rsa_modulus_bits(raw_blob: bytes) -> int | None:
+def _rsa_modulus_bits(raw_blob: bytes) -> Optional[int]:
     """Extract exact RSA modulus bit length from RFC 4253 ssh-rsa wire blob."""
     try:
         key_type, off = _read_ssh_string(raw_blob, 0)
@@ -239,7 +235,7 @@ def _rsa_modulus_bits(raw_blob: bytes) -> int | None:
         return None
 
 
-def parse_openssh_cert(cert_str: str) -> dict[str, Any]:
+def parse_openssh_cert(cert_str: str) -> Dict[str, Any]:
     """Parse an OpenSSH certificate (-cert.pub) wire blob into serial, key_id, principals, and UTC validity."""
     parts = cert_str.strip().split()
     if len(parts) < 2:
@@ -289,7 +285,7 @@ def parse_openssh_cert(cert_str: str) -> dict[str, Any]:
 
     key_id_bytes, off = _read_ssh_string(blob, off)
     principals_blob, off = _read_ssh_string(blob, off)
-    principals: list[str] = []
+    principals: List[str] = []
     poff = 0
     while poff < len(principals_blob):
         pbytes, poff = _read_ssh_string(principals_blob, poff)
@@ -328,7 +324,7 @@ def parse_openssh_cert(cert_str: str) -> dict[str, Any]:
     }
 
 
-def parse_and_inspect_pubkey(pubkey_str: str) -> dict[str, Any]:
+def parse_and_inspect_pubkey(pubkey_str: str) -> Dict[str, Any]:
     """Parse an OpenSSH public key and return normalized text, type, bits, and SHA256 fingerprint."""
     try:
         parsed = SSHPublicKey(pubkey_str.strip())
@@ -342,7 +338,7 @@ def parse_and_inspect_pubkey(pubkey_str: str) -> dict[str, Any]:
     digest = hashlib.sha256(raw_blob).digest()
     sha256_fp = "SHA256:" + base64.b64encode(digest).decode("ascii").rstrip("=")
 
-    bits: int | None = None
+    bits: Optional[int] = None
     if key_type == "ssh-rsa":
         bits = _rsa_modulus_bits(raw_blob)
     elif key_type in {"ssh-ed25519", "sk-ssh-ed25519@openssh.com"}:
@@ -365,9 +361,9 @@ def parse_and_inspect_pubkey(pubkey_str: str) -> dict[str, Any]:
 def validate_pubkey_strength(
     pubkey_str: str,
     *,
-    profile: str | None = None,
+    profile: Optional[str] = None,
     min_rsa_bits: int = DEFAULT_MIN_RSA_BITS,
-) -> dict[str, Any]:
+) -> Dict[str, Any]:
     """Validate public key syntax, minimum cryptographic strength, and profile match."""
     info = parse_and_inspect_pubkey(pubkey_str)
     key_type = info["key_type"]
@@ -394,38 +390,45 @@ def validate_pubkey_strength(
     return info
 
 
-def _first_val(entry: dict[str, Any], attr: str, default: Any = None) -> Any:
+def _first_val(entry: Dict[str, Any], attr: str, default: Any = None) -> Any:
     val = entry.get(attr)
     if isinstance(val, (list, tuple)):
         return val[0] if val else default
     return val if val is not None else default
 
 
-def _parse_timestamp(value: Any) -> dt.datetime | None:
+def _parse_timestamp(value: Any) -> Optional[dt.datetime]:
     if isinstance(value, dt.datetime):
         return value if value.tzinfo else value.replace(tzinfo=dt.timezone.utc)
     if isinstance(value, str) and value:
-        # Handle GeneralizedTime (YYYYMMDDHHMMSSZ) or ISO-8601
+        # Handle GeneralizedTime (YYYYMMDDHHMMSSZ) or ISO-8601 on Python 3.6+
         if re.match(r"^\d{14}Z$", value):
             return dt.datetime.strptime(value, "%Y%m%d%H%M%SZ").replace(tzinfo=dt.timezone.utc)
-        try:
-            parsed = dt.datetime.fromisoformat(value)
-            return parsed if parsed.tzinfo else parsed.replace(tzinfo=dt.timezone.utc)
-        except ValueError:
-            return None
+        s = value.strip()
+        if s.endswith("Z"):
+            s = s[:-1] + "+0000"
+        elif re.search(r"[+-]\d{2}:\d{2}$", s):
+            s = s[:-3] + s[-2:]
+        for fmt in ("%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%dT%H:%M:%S.%f%z", "%Y-%m-%dT%H:%M:%S"):
+            try:
+                parsed = dt.datetime.strptime(s, fmt)
+                return parsed if parsed.tzinfo else parsed.replace(tzinfo=dt.timezone.utc)
+            except ValueError:
+                continue
+        return None
     return None
 
 
 def audit_resource_entry(
-    entry: dict[str, Any],
+    entry: Dict[str, Any],
     *,
     max_age_days: int = DEFAULT_MAX_AGE_DAYS,
     min_rsa_bits: int = DEFAULT_MIN_RSA_BITS,
-    now: dt.datetime | None = None,
-    key_entries: dict[str, dict[str, Any]] | None = None,
-) -> list[str]:
+    now: Optional[dt.datetime] = None,
+    key_entries: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> List[str]:
     """Return human-readable audit findings for a single ipaUserSshResource entry."""
-    findings: list[str] = []
+    findings: List[str] = []
     now = now or utc_now()
 
     active_pub = _first_val(entry, "ipasshresourceactivepubkey")
@@ -444,7 +447,7 @@ def audit_resource_entry(
             f"(supported: {', '.join(preset.supported_profiles)}; see {preset.docs_url})."
         )
 
-    def _audit_key_blob(label: str, pub: str | None, created: Any, target_prof: str, pend: str | None) -> None:
+    def _audit_key_blob(label: str, pub: Optional[str], created: Any, target_prof: str, pend: Optional[str]) -> None:
         if not pub:
             findings.append(f"WARN: {label} has no active public key registered.")
         else:
@@ -523,10 +526,10 @@ def audit_resource_entry(
 
 
 def render_user_ssh_config(
-    entries: list[dict[str, Any]],
+    entries: List[Dict[str, Any]],
     *,
     key_dir: str = "~/.ssh/keymgr/keys",
-    key_entries: dict[str, dict[str, Any]] | None = None,
+    key_entries: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> str:
     """Render an OpenSSH client config snippet from a user's ipaUserSshResource and ipaUserSshKey entries."""
     lines = [
@@ -559,7 +562,7 @@ def render_user_ssh_config(
         lines.append("    IdentitiesOnly yes")
 
         uses_pq_hybrid = profile == "pq-hybrid"
-        pkcs11_providers: list[str] = []
+        pkcs11_providers: List[str] = []
 
         for kref in key_refs:
             kentry = (key_entries or {}).get(kref) or {}
@@ -626,16 +629,16 @@ def _escape_auth_opt_value(value: str) -> str:
 
 def format_resource_authorized_key(
     pubkey: str,
-    resource_entry: dict[str, Any],
+    resource_entry: Dict[str, Any],
     *,
-    key_name: str | None = None,
+    key_name: Optional[str] = None,
 ) -> str:
     """Apply resource-level or per-key authorized_keys options (forced command, restrict, etc.) to `pubkey`."""
     forced_cmd = _first_val(resource_entry, "ipasshresourceforcedcommand")
     raw_opts = list(resource_entry.get("ipasshresourcekeyoptions") or [])
 
-    per_key_opts: list[str] = []
-    global_opts: list[str] = []
+    per_key_opts: List[str] = []
+    global_opts: List[str] = []
     for item in raw_opts:
         if not item:
             continue
@@ -649,7 +652,7 @@ def format_resource_authorized_key(
                 continue
         global_opts.append(item.strip())
 
-    opts: list[str] = []
+    opts: List[str] = []
     if per_key_opts:
         opts.extend(per_key_opts)
     else:
@@ -676,7 +679,7 @@ def _is_truthy(value: Any) -> bool:
     return bool(value)
 
 
-def _key_is_ipa_synced(ldap: Any, parent_dn: Any, key_name: str, key_entry: dict[str, Any]) -> bool:
+def _key_is_ipa_synced(ldap: Any, parent_dn: Any, key_name: str, key_entry: Dict[str, Any]) -> bool:
     """Return True if a reusable key has syncipa=True or is referenced by any deploymethod=ipa resource."""
     if _is_truthy(_first_val(key_entry, "ipasshkeysyncipa", False)):
         return True
@@ -700,9 +703,9 @@ def _collect_user_ipa_managed_pubkeys(
     parent_dn: Any,
     *,
     exclude_dn: Any = None,
-) -> set[str]:
+) -> Set[str]:
     """Collect all active/pending pubkeys currently required in ipasshpubkey by user's IPA-synced entries."""
-    needed: set[str] = set()
+    needed: Set[str] = set()
     res_entries, _t1 = ldap.find_entries(
         filter="(objectclass=ipaUserSshResource)",
         attrs_list=[
@@ -763,8 +766,8 @@ def _sync_user_ipasshpubkey(
     ldap: Any,
     user_dn: Any,
     *,
-    add_keys: list[str] | tuple[str, ...] = (),
-    remove_keys: list[str] | tuple[str, ...] = (),
+    add_keys: Union[List[str], Tuple[str, ...]] = (),
+    remove_keys: Union[List[str], Tuple[str, ...]] = (),
     exclude_dn: Any = None,
 ) -> None:
     """Safely add/remove public keys in the IPA user's ipasshpubkey attribute for SSSD delivery.
@@ -809,7 +812,7 @@ def _sync_user_ipasshpubkey(
         ldap.update_entry(user_entry)
 
 
-def _annotate_entry(entry: dict[str, Any]) -> None:
+def _annotate_entry(entry: Dict[str, Any]) -> None:
     """Attach computed fingerprint, rotation-state, and preset UI URL attributes for display."""
     active_pub = _first_val(entry, "ipasshresourceactivepubkey")
     pending_pub = _first_val(entry, "ipasshresourcependingpubkey")
@@ -1134,7 +1137,7 @@ class usersshresource_add(LDAPCreate):
     def post_callback(self, ldap, dn, entry_attrs, *keys, **options):
         if _first_val(entry_attrs, "ipasshresourcedeploymethod") == "ipa":
             parent_dn = self.api.Object.user.get_dn(keys[0])
-            pubs_to_add: list[str] = []
+            pubs_to_add: List[str] = []
             active_pub = _first_val(entry_attrs, "ipasshresourceactivepubkey")
             if active_pub:
                 pubs_to_add.append(format_resource_authorized_key(active_pub, entry_attrs))
@@ -1228,7 +1231,7 @@ class usersshresource_mod(LDAPUpdate):
     def post_callback(self, ldap, dn, entry_attrs, *keys, **options):
         if _first_val(entry_attrs, "ipasshresourcedeploymethod") == "ipa":
             parent_dn = self.api.Object.user.get_dn(keys[0])
-            pubs_to_add: list[str] = []
+            pubs_to_add: List[str] = []
             active_pub = _first_val(entry_attrs, "ipasshresourceactivepubkey")
             if active_pub:
                 pubs_to_add.append(format_resource_authorized_key(active_pub, entry_attrs))
@@ -1289,7 +1292,7 @@ class usersshresource_show(LDAPRetrieve):
     def post_callback(self, ldap, dn, entry_attrs, *keys, **options):
         if _first_val(entry_attrs, "ipasshresourcedeploymethod") == "ipa":
             parent_dn = self.api.Object.user.get_dn(keys[0])
-            pubs_to_add: list[str] = []
+            pubs_to_add: List[str] = []
             active_pub = _first_val(entry_attrs, "ipasshresourceactivepubkey")
             if active_pub:
                 pubs_to_add.append(format_resource_authorized_key(active_pub, entry_attrs))
@@ -1525,7 +1528,7 @@ class usersshresource_audit(LDAPQuery):
         )
         key_map = {str(_first_val(k, "cn", "")): k for k in key_list}
 
-        report: dict[str, list[str]] = {}
+        report: Dict[str, List[str]] = {}
         issue_count = 0
         for entry in entries:
             name = str(_first_val(entry, "cn", ""))
@@ -1594,7 +1597,7 @@ class usersshresource_sshconfig(LDAPQuery):
 # Reusable Per-User SSH Key Object (shared across multiple resources)
 # ---------------------------------------------------------------------------
 
-def _annotate_key_entry(entry: dict[str, Any]) -> None:
+def _annotate_key_entry(entry: Dict[str, Any]) -> None:
     active_pub = _first_val(entry, "ipasshkeyactivepubkey")
     pending_pub = _first_val(entry, "ipasshkeypendingpubkey")
     if active_pub:
@@ -2108,7 +2111,7 @@ class usersshkey_setcert(LDAPQuery):
 # Trusted SSH Certificate Authorities (public keys only; zero-downtime rollover)
 # ---------------------------------------------------------------------------
 
-def _annotate_ca_entry(entry: dict[str, Any]) -> None:
+def _annotate_ca_entry(entry: Dict[str, Any]) -> None:
     active_pub = _first_val(entry, "ipasshcaactivepubkey")
     pending_pub = _first_val(entry, "ipasshcapendingpubkey")
     if active_pub:
@@ -2374,7 +2377,7 @@ class sshca_trustedkeys(LDAPQuery):
         ldap = self.obj.backend
         dn = self.obj.get_dn(*keys)
         entry = ldap.get_entry(dn, self.obj.default_attributes)
-        pubs: list[str] = []
+        pubs: List[str] = []
         if _first_val(entry, "ipasshcapendingpubkey"):
             pubs.append(_first_val(entry, "ipasshcapendingpubkey"))
         if _first_val(entry, "ipasshcaactivepubkey"):
@@ -2400,7 +2403,7 @@ class usersshresource_presets(Command):
     )
 
     def execute(self, **options):
-        result: dict[str, dict[str, Any]] = {}
+        result: Dict[str, Dict[str, Any]] = {}
         for name, preset in RESOURCE_PRESETS.items():
             result[name] = {
                 "display_name": preset.display_name,

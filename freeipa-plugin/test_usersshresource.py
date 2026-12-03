@@ -1,8 +1,6 @@
 #!/usr/bin/env python3
 """Unit tests for the FreeIPA usersshresource server & client plugins."""
 
-from __future__ import annotations
-
 import datetime as dt
 import importlib.util
 import os
@@ -13,6 +11,7 @@ import tempfile
 import types
 import unittest
 from pathlib import Path
+from typing import Dict, Optional, Tuple
 
 PLUGIN_ROOT = Path(__file__).resolve().parent
 SERVER_PLUGIN_PATH = PLUGIN_ROOT / "ipaserver" / "plugins" / "usersshresource.py"
@@ -68,19 +67,20 @@ srv_plugin = _load_module("usersshresource_server_test", SERVER_PLUGIN_PATH)
 cli_plugin = _load_module("usersshresource_client_test", CLIENT_PLUGIN_PATH)
 
 
-def _gen_pubkey(tmpdir: Path, name: str, key_type: str, bits: int | None = None) -> tuple[str, str]:
+def _gen_pubkey(tmpdir: Path, name: str, key_type: str, bits: Optional[int] = None) -> Tuple[str, str]:
     """Generate a real keypair via ssh-keygen and return (pubkey_text, expected_sha256_fp)."""
     key_file = tmpdir / name
     cmd = ["ssh-keygen", "-t", key_type, "-N", "", "-f", str(key_file)]
     if bits is not None:
         cmd.extend(["-b", str(bits)])
-    subprocess.run(cmd, check=True, capture_output=True)
+    subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     pub_text = Path(f"{key_file}.pub").read_text(encoding="utf-8").strip()
     fp_proc = subprocess.run(
         ["ssh-keygen", "-l", "-E", "sha256", "-f", f"{key_file}.pub"],
         check=True,
-        capture_output=True,
-        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        universal_newlines=True,
     )
     expected_fp = fp_proc.stdout.strip().split()[1]
     return pub_text, expected_fp
@@ -90,7 +90,7 @@ class _FakeLDAP:
     SCOPE_ONELEVEL = 1
 
     def __init__(self) -> None:
-        self.entries: dict[str, dict] = {}
+        self.entries: Dict[str, dict] = {}
 
     def get_entry(self, dn: str, attrs_list=None) -> dict:
         return self.entries[dn]
@@ -425,7 +425,8 @@ class TestFreeIPAUserSSHResource(unittest.TestCase):
                 str(self.tmp / "ipa_user.pub"),
             ],
             check=True,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
         )
         cert_txt = (self.tmp / "ipa_user-cert.pub").read_text(encoding="utf-8").strip()
 
@@ -636,7 +637,7 @@ class TestFreeIPAUserSSHResource(unittest.TestCase):
                     "--slot", "1", "--init-token", "--label", "ipatok", "--so-pin", "12345678",
                 ],
                 check=True,
-                capture_output=True,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             )
             subprocess.run(
                 [
@@ -644,7 +645,7 @@ class TestFreeIPAUserSSHResource(unittest.TestCase):
                     "--slot", "1", "--login", "--so-pin", "12345678", "--init-pin", "--pin", "123456",
                 ],
                 check=True,
-                capture_output=True,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             )
             subprocess.run(
                 [
@@ -653,7 +654,7 @@ class TestFreeIPAUserSSHResource(unittest.TestCase):
                     "--keypairgen", "--key-type", "EC:edwards25519", "--label", "ipa-card", "--id", "01",
                 ],
                 check=True,
-                capture_output=True,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             )
 
             # 1. Client plugin extracts pubkey + pkcs11 URI directly from Kryoptic token
