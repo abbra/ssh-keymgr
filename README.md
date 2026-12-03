@@ -36,6 +36,19 @@ Inspect supported profiles on your machine:
 ./ssh-keymgr profiles
 ```
 
+Enable dynamic shell completion (completes subcommands, flags, presets, profiles, and your live resources/keys/CAs):
+
+```bash
+# Bash (add to ~/.bashrc or save to ~/.local/share/bash-completion/completions/ssh-keymgr)
+eval "$(./ssh-keymgr completion bash)"
+
+# Zsh (add to ~/.zshrc)
+eval "$(./ssh-keymgr completion zsh)"
+
+# Fish (add to ~/.config/fish/completions/ssh-keymgr.fish)
+./ssh-keymgr completion fish | source
+```
+
 ## Common Workflows
 
 ### 1. Add a new resource (dedicated or reusable keys)
@@ -187,6 +200,7 @@ When recommendations evolve (for example, moving your default from `ed25519` to 
 | `ca-rotate` / `ca-finalize` / `ca-rollback` | Zero-downtime dual-CA key rollover |
 | `cert-sign` / `cert-show` / `cert-revoke` | Sign keys into OpenSSH certificates, inspect certs, and maintain KRL revocation lists |
 | `install-config` | Idempotently add `Include ~/.ssh/keymgr/ssh_config` to `~/.ssh/config` |
+| `completion` | Print dynamic shell completion script for `bash`, `zsh`, or `fish` |
 
 ## Storage Layout
 
