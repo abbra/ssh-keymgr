@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import datetime as dt
 import importlib.util
+import os
 import re
 import subprocess
 import sys
@@ -609,6 +610,184 @@ class TestFreeIPAUserSSHResource(unittest.TestCase):
         del_cmd.api = fake_api
         del_cmd.pre_callback(ldap, ipa_dn, "alice", "corp-servers")
         self.assertEqual(ldap.entries[user_dn]["ipasshpubkey"], [preexisting_pub])
+
+    def test_pkcs11_kryoptic_client_extraction_sshconfig_and_pq_hybrid(self) -> None:
+        from ipalib import errors
+
+        kryoptic_so = Path("/usr/lib64/pkcs11/libkryoptic_pkcs11.so")
+        if not kryoptic_so.is_file():
+            self.skipTest("Kryoptic PKCS#11 module not installed")
+
+        # Initialize isolated Kryoptic SQLite token
+        tok_dir = self.tmp / "kryoptic_ipa"
+        tok_dir.mkdir(mode=0o700)
+        conf_path = tok_dir / "kryoptic.conf"
+        db_path = tok_dir / "token.sql"
+        conf_path.write_text(
+            f'[[slots]]\nslot = 1\ndbtype = "sqlite"\ndbargs = "{db_path}"\n',
+            encoding="utf-8",
+        )
+        prev_conf = os.environ.get("KRYOPTIC_CONF")
+        os.environ["KRYOPTIC_CONF"] = str(conf_path)
+        try:
+            subprocess.run(
+                [
+                    "pkcs11-tool", "--module", str(kryoptic_so),
+                    "--slot", "1", "--init-token", "--label", "ipatok", "--so-pin", "12345678",
+                ],
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(
+                [
+                    "pkcs11-tool", "--module", str(kryoptic_so),
+                    "--slot", "1", "--login", "--so-pin", "12345678", "--init-pin", "--pin", "123456",
+                ],
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(
+                [
+                    "pkcs11-tool", "--module", str(kryoptic_so),
+                    "--slot", "1", "--login", "--pin", "123456",
+                    "--keypairgen", "--key-type", "EC:edwards25519", "--label", "ipa-card", "--id", "01",
+                ],
+                check=True,
+                capture_output=True,
+            )
+
+            # 1. Client plugin extracts pubkey + pkcs11 URI directly from Kryoptic token
+            opts = {"ipasshkeypkcs11provider": str(kryoptic_so)}
+            pub_text = cli_plugin._resolve_key_input("pkcs11:ipa-card", opts)
+            self.assertIsNotNone(pub_text)
+            self.assertTrue(pub_text.startswith("ssh-ed25519 "))
+            self.assertEqual(opts["ipasshkeystorage"], "pkcs11")
+            self.assertTrue(opts["ipasshkeypkcs11uri"].startswith("pkcs11:"))
+        finally:
+            if prev_conf is None:
+                os.environ.pop("KRYOPTIC_CONF", None)
+            else:
+                os.environ["KRYOPTIC_CONF"] = prev_conf
+
+        # 2. Server plugin registers PKCS#11 reusable key (and rejects storage=pkcs11 without provider)
+        ldap = _FakeLDAP()
+        user_dn = "uid=alice,cn=users,cn=accounts,dc=example,dc=com"
+        kdn = f"cn=card-main,{user_dn}"
+        fake_api = types.SimpleNamespace(
+            Object=types.SimpleNamespace(
+                user=types.SimpleNamespace(get_dn=lambda u: f"uid={u},cn=users,cn=accounts,dc=example,dc=com"),
+                usersshkey=types.SimpleNamespace(
+                    get_dn=lambda u, k: f"cn={k},uid={u},cn=users,cn=accounts,dc=example,dc=com"
+                ),
+            )
+        )
+        key_add = srv_plugin.usersshkey_add()
+        key_add.api = fake_api
+
+        with self.assertRaises(errors.ValidationError):
+            key_add.pre_callback(
+                ldap, kdn,
+                {"cn": ["card-main"], "ipasshkeystorage": "pkcs11", "ipasshkeyactivepubkey": pub_text},
+                [], "alice", "card-main",
+            )
+
+        kattrs = {
+            "dn": kdn,
+            "cn": ["card-main"],
+            "ipasshkeyprofile": "ed25519",
+            "ipasshkeystorage": "pkcs11",
+            "ipasshkeypkcs11provider": str(kryoptic_so),
+            "ipasshkeypkcs11uri": opts["ipasshkeypkcs11uri"],
+            "ipasshkeyactivepubkey": pub_text,
+        }
+        key_add.pre_callback(ldap, kdn, kattrs, [], "alice", "card-main")
+        ldap.entries[kdn] = {k: v if isinstance(v, list) else [v] for k, v in kattrs.items()}
+        ldap.entries[kdn]["dn"] = kdn
+
+        # 3. Attach to resource -> sshconfig emits PKCS11Provider + .pub IdentityFile + pq-hybrid PubkeyAcceptedAlgorithms
+        rdn = f"cn=sc-host,{user_dn}"
+        ldap.entries[rdn] = {
+            "dn": rdn,
+            "cn": ["sc-host"],
+            "ipasshresourceowner": [user_dn],
+            "ipasshresourcehost": ["sc.example.com"],
+            "ipasshresourceprofile": ["pq-hybrid"],
+            "ipasshresourcekeyref": ["card-main"],
+        }
+        cfg = srv_plugin.render_user_ssh_config(
+            [ldap.entries[rdn]],
+            key_entries={"card-main": ldap.entries[kdn]},
+        )
+        self.assertIn(f"PKCS11Provider {kryoptic_so}", cfg)
+        self.assertIn("IdentityFile ~/.ssh/keymgr/keys/card-main_pkcs11_active.pub", cfg)
+        self.assertIn("PubkeyAcceptedAlgorithms +ssh-mldsa44-ed25519,ssh-mldsa44-ed25519-cert", cfg)
+
+        # 4. usersshkey_del refuses to delete a key still referenced by a resource
+        key_del = srv_plugin.usersshkey_del()
+        key_del.api = fake_api
+        with self.assertRaises(errors.ValidationError):
+            key_del.pre_callback(ldap, kdn, "alice", "card-main")
+
+    def test_forced_command_restrictions_and_sssd_sync(self) -> None:
+        adm_pub, adm_fp = _gen_pubkey(self.tmp, "ipa_adm", "ed25519")
+        bak_pub, _ = _gen_pubkey(self.tmp, "ipa_bak", "ed25519")
+
+        # parse_and_inspect_pubkey handles option-prefixed keys cleanly
+        prefixed = f'restrict,command="/usr/local/bin/backup" {adm_pub}'
+        pinfo = srv_plugin.parse_and_inspect_pubkey(prefixed)
+        self.assertEqual(pinfo["fingerprint"], adm_fp)
+        self.assertEqual(pinfo["key_type"], "ssh-ed25519")
+
+        ldap = _FakeLDAP()
+        user_dn = "uid=alice,cn=users,cn=accounts,dc=example,dc=com"
+        ldap.entries[user_dn] = {
+            "dn": user_dn,
+            "uid": ["alice"],
+            "objectclass": ["top", "person", "posixaccount"],
+            "ipasshpubkey": [],
+        }
+        fake_api = types.SimpleNamespace(
+            Object=types.SimpleNamespace(
+                user=types.SimpleNamespace(get_dn=lambda u: f"uid={u},cn=users,cn=accounts,dc=example,dc=com"),
+                usersshkey=types.SimpleNamespace(
+                    get_dn=lambda u, k: f"cn={k},uid={u},cn=users,cn=accounts,dc=example,dc=com"
+                ),
+            )
+        )
+
+        # Register two reusable keys under alice
+        for kname, pub in (("admin-k", adm_pub), ("backup-k", bak_pub)):
+            kdn = f"cn={kname},{user_dn}"
+            ldap.entries[kdn] = {
+                "dn": kdn,
+                "cn": [kname],
+                "ipasshkeyowner": [user_dn],
+                "ipasshkeyprofile": ["ed25519"],
+                "ipasshkeyactivepubkey": [pub],
+                "ipasshkeyactivekeycreated": [srv_plugin.utc_now()],
+            }
+
+        # Add an IPA-enrolled resource with per-key restriction on backup-k
+        res_add = srv_plugin.usersshresource_add()
+        res_add.api = fake_api
+        rdn = f"cn=backup-hosts,{user_dn}"
+        rattrs = {
+            "dn": rdn,
+            "cn": ["backup-hosts"],
+            "ipasshresourcehost": "*.backup.example",
+            "ipasshresourcedeploymethod": "ipa",
+            "ipasshresourcekeyref": ["admin-k", "backup-k"],
+            "ipasshresourcekeyoptions": ['backup-k:restrict,command="/usr/local/bin/run-backup"'],
+        }
+        res_add.pre_callback(ldap, rdn, rattrs, [], "alice", "backup-hosts")
+        rentry = {k: v if isinstance(v, list) else [v] for k, v in rattrs.items()}
+        rentry["dn"] = rdn
+        ldap.entries[rdn] = rentry
+        res_add.post_callback(ldap, rdn, rentry, "alice", "backup-hosts")
+
+        synced = ldap.entries[user_dn]["ipasshpubkey"]
+        self.assertIn(adm_pub, synced)
+        self.assertIn(f'restrict,command="/usr/local/bin/run-backup" {bak_pub}', synced)
 
 
 if __name__ == "__main__":
