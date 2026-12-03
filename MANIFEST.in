@@ -1,0 +1,6 @@
+include COPYING
+include README.md
+include ssh-keymgr
+recursive-include ssh_keymgr *.py
+recursive-include freeipa-plugin *.py *.ldif *.update *.md
+global-exclude __pycache__ *.pyc
