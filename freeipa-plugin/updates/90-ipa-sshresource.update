@@ -1,0 +1,33 @@
+# 90-ipa-sshresource.update
+#
+# FreeIPA LDAP update file for ipaUserSshResource self-service ACIs and index.
+# Apply with: ipa-ldap-updater --schema-file=90-ipa-sshresource.ldif 90-ipa-sshresource.update
+
+# Allow IPA users to manage their own SSH resource entries stored under their user DN.
+# Ownership is enforced both by subtree placement and by ipaSshResourceOwner#USERDN.
+dn: cn=users,cn=accounts,$SUFFIX
+add:aci:(targetfilter="(objectclass=ipaUserSshResource)")(targetattr="cn || objectclass || description || ipaSshResourceOwner || ipaSshResourcePreset || ipaSshResourceKeyRef || ipaSshResourceHost || ipaSshResourceUser || ipaSshResourcePort || ipaSshResourceProxyJump || ipaSshResourceProfile || ipaSshResourceDeployMethod || ipaSshResourceActivePubKey || ipaSshResourceActiveKeyCreated || ipaSshResourcePendingPubKey || ipaSshResourcePendingKeyCreated || ipaSshResourceRetiredKeyFp || ipaSshResourceExtraConfig")(version 3.0; acl "Users can manage their own SSH resources"; allow (read, search, compare, add, delete, write) userdnattr="ipaSshResourceOwner#USERDN";)
+add:aci:(targetfilter="(objectclass=ipaUserSshKey)")(targetattr="cn || objectclass || description || ipaSshKeyOwner || ipaSshKeyProfile || ipaSshKeySyncIpa || ipaSshKeyActivePubKey || ipaSshKeyActiveKeyCreated || ipaSshKeyPendingPubKey || ipaSshKeyPendingKeyCreated || ipaSshKeyRetiredKeyFp || ipaSshKeyCert || ipaSshKeyCertCA || ipaSshKeyCertValidBefore")(version 3.0; acl "Users can manage their own reusable SSH keys"; allow (read, search, compare, add, delete, write) userdnattr="ipaSshKeyOwner#USERDN";)
+
+# Container for trusted SSH Certificate Authority public keys (no private keys stored)
+dn: cn=sshcas,cn=etc,$SUFFIX
+default:objectClass: top
+default:objectClass: nsContainer
+default:cn: sshcas
+
+# Index owner attributes for fast owner-based lookups and ACI evaluation
+dn: cn=ipaSshResourceOwner,cn=index,cn=userRoot,cn=ldbm database,cn=plugins,cn=config
+default:cn: ipaSshResourceOwner
+default:objectClass: top
+default:objectClass: nsIndex
+default:nsSystemIndex: false
+default:nsIndexType: eq
+default:nsIndexType: pres
+
+dn: cn=ipaSshKeyOwner,cn=index,cn=userRoot,cn=ldbm database,cn=plugins,cn=config
+default:cn: ipaSshKeyOwner
+default:objectClass: top
+default:objectClass: nsIndex
+default:nsSystemIndex: false
+default:nsIndexType: eq
+default:nsIndexType: pres
