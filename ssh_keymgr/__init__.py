@@ -1,7 +1,5 @@
 """ssh-keymgr: Generate, audit, probe, and zero-downtime upgrade SSH keys and CAs."""
 
-from __future__ import annotations
-
 from pathlib import Path
 
 __version__ = "0.1.0"

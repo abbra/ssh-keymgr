@@ -16,10 +16,7 @@ Design goals:
 - Standard library only (Python 3.10+).
 """
 
-from __future__ import annotations
-
 import argparse
-import dataclasses
 import datetime as dt
 import json
 import os
@@ -31,28 +28,27 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, Dict, FrozenSet, List, NamedTuple, Optional, Set, Tuple, Union
 
 
 # ---------------------------------------------------------------------------
 # Security Profiles & Policy Defaults
 # ---------------------------------------------------------------------------
 
-@dataclasses.dataclass(frozen=True)
-class KeyProfile:
+class KeyProfile(NamedTuple):
     name: str
     ssh_type: str               # Argument to `ssh-keygen -t`
     query_name: str             # Name reported by `ssh -Q key-plain`
-    sig_algs: tuple[str, ...]   # RFC 8308 server-sig-algs that satisfy this profile
-    bits: int | None            # Argument to `-b` (None = algorithm default)
+    sig_algs: Tuple[str, ...]   # RFC 8308 server-sig-algs that satisfy this profile
+    bits: Optional[int]         # Argument to `-b` (None = algorithm default)
     kdf_rounds: int             # Argument to `-a` (bcrypt KDF rounds)
     description: str
-    extra_args: tuple[str, ...] = ()
+    extra_args: Tuple[str, ...] = ()
     recommended: bool = True
     hardware: bool = False
 
 
-PROFILES: dict[str, KeyProfile] = {
+PROFILES: Dict[str, KeyProfile] = {
     "ed25519": KeyProfile(
         name="ed25519",
         ssh_type="ed25519",
@@ -98,27 +94,26 @@ PROFILES: dict[str, KeyProfile] = {
 }
 
 # Preference order for software key profiles (strongest first)
-SOFTWARE_PROFILE_RANK: tuple[str, ...] = ("pq-hybrid", "ed25519", "rsa-legacy")
+SOFTWARE_PROFILE_RANK: Tuple[str, ...] = ("pq-hybrid", "ed25519", "rsa-legacy")
 
-PQ_KEX_PREFIXES: tuple[str, ...] = ("mlkem", "sntrup761")
+PQ_KEX_PREFIXES: Tuple[str, ...] = ("mlkem", "sntrup761")
 
 
-@dataclasses.dataclass(frozen=True)
-class ResourcePreset:
+class ResourcePreset(NamedTuple):
     name: str
     display_name: str
-    hostnames: tuple[str, ...]
+    hostnames: Tuple[str, ...]
     default_user: str
     default_port: int
     deploy_method: str
-    supported_profiles: tuple[str, ...]
+    supported_profiles: Tuple[str, ...]
     recommended_profile: str
     keys_ui_url: str
     docs_url: str
     notes: str
 
 
-RESOURCE_PRESETS: dict[str, ResourcePreset] = {
+RESOURCE_PRESETS: Dict[str, ResourcePreset] = {
     "codeberg": ResourcePreset(
         name="codeberg",
         display_name="Codeberg (Forgejo)",
@@ -200,7 +195,7 @@ RESOURCE_PRESETS: dict[str, ResourcePreset] = {
 }
 
 
-def resolve_preset(preset_name: str | None = None, hostname: str | None = None) -> ResourcePreset | None:
+def resolve_preset(preset_name: Optional[str] = None, hostname: Optional[str] = None) -> Optional[ResourcePreset]:
     """Look up a ResourcePreset explicitly by name or implicitly by hostname."""
     if preset_name:
         if preset_name not in RESOURCE_PRESETS:
@@ -215,7 +210,7 @@ def resolve_preset(preset_name: str | None = None, hostname: str | None = None) 
                 return preset
     return None
 
-DEFAULT_POLICY: dict[str, Any] = {
+DEFAULT_POLICY: Dict[str, Any] = {
     "default_profile": "ed25519",
     "max_age_days": 365,
     "min_rsa_bits": 3072,
@@ -239,7 +234,18 @@ def utc_now_iso() -> str:
 
 
 def parse_iso_dt(value: str) -> dt.datetime:
-    return dt.datetime.fromisoformat(value)
+    """Parse ISO-8601 timestamps (with Z, ±HH:MM offset, or naive) on Python 3.6+."""
+    s = value.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+0000"
+    elif re.search(r"[+-]\d{2}:\d{2}$", s):
+        s = s[:-3] + s[-2:]
+    for fmt in ("%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%dT%H:%M:%S.%f%z", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S"):
+        try:
+            return dt.datetime.strptime(s, fmt)
+        except ValueError:
+            continue
+    raise ValueError(f"Unsupported ISO datetime format: {value!r}")
 
 
 def validate_resource_name(name: str) -> str:
@@ -280,20 +286,22 @@ def atomic_write(path: Path, content: str, mode: int = 0o600) -> None:
 
 
 def run_cmd(
-    cmd: list[str],
+    cmd: List[str],
     *,
     capture: bool = True,
     check: bool = True,
-    input_text: str | None = None,
-) -> subprocess.CompletedProcess[str]:
+    input_text: Optional[str] = None,
+) -> subprocess.CompletedProcess:
     try:
-        return subprocess.run(
-            cmd,
-            text=True,
-            input=input_text,
-            capture_output=capture,
-            check=check,
-        )
+        kwargs: Dict[str, Any] = {
+            "universal_newlines": True,
+            "input": input_text,
+            "check": check,
+        }
+        if capture:
+            kwargs["stdout"] = subprocess.PIPE
+            kwargs["stderr"] = subprocess.PIPE
+        return subprocess.run(cmd, **kwargs)
     except FileNotFoundError as exc:
         raise KeyMgrError(f"Required executable not found: {cmd[0]}") from exc
     except subprocess.CalledProcessError as exc:
@@ -303,14 +311,14 @@ def run_cmd(
         raise KeyMgrError(f"Command failed ({' '.join(cmd)}): {detail}") from exc
 
 
-def supported_key_types() -> set[str]:
+def supported_key_types() -> Set[str]:
     proc = run_cmd(["ssh", "-Q", "key-plain"], capture=True, check=False)
     if proc.returncode != 0:
         return set()
     return {line.strip() for line in proc.stdout.splitlines() if line.strip()}
 
 
-def inspect_key_file(key_path: Path) -> dict[str, Any]:
+def inspect_key_file(key_path: Path) -> Dict[str, Any]:
     """Return algorithm, bits, fingerprint, comment, permissions, and passphrase status."""
     if not key_path.exists():
         return {"exists": False}
@@ -321,7 +329,7 @@ def inspect_key_file(key_path: Path) -> dict[str, Any]:
     pub_path = Path(f"{key_path}.pub")
     target = pub_path if pub_path.exists() else key_path
     proc = run_cmd(["ssh-keygen", "-l", "-E", "sha256", "-f", str(target)], check=False)
-    bits: int | None = None
+    bits: Optional[int] = None
     fingerprint = ""
     key_type = "unknown"
     comment = ""
@@ -372,11 +380,11 @@ def _escape_auth_opt_value(value: str) -> str:
     return value.replace("\\", "\\\\").replace('"', '\\"')
 
 
-def format_authorized_key_line(pubkey: str, restriction: dict[str, Any] | None) -> str:
+def format_authorized_key_line(pubkey: str, restriction: Optional[Dict[str, Any]]) -> str:
     """Prepend OpenSSH authorized_keys options (restrict, from, command, extra) to a public key."""
     if not restriction:
         return pubkey.strip()
-    opts: list[str] = []
+    opts: List[str] = []
     if restriction.get("restrict"):
         opts.append("restrict")
     if restriction.get("from"):
@@ -391,7 +399,7 @@ def format_authorized_key_line(pubkey: str, restriction: dict[str, Any] | None) 
     return f"{','.join(opts)} {pubkey.strip()}"
 
 
-def get_key_restriction(res: dict[str, Any], key_name: str) -> dict[str, Any] | None:
+def get_key_restriction(res: Dict[str, Any], key_name: str) -> Optional[Dict[str, Any]]:
     """Return the effective authorized_keys restriction for `key_name` on `res`."""
     restrictions = res.get("key_restrictions") or {}
     if key_name in restrictions:
@@ -401,7 +409,7 @@ def get_key_restriction(res: dict[str, Any], key_name: str) -> dict[str, Any] | 
     return None
 
 
-def build_restriction_from_args(args: argparse.Namespace) -> dict[str, Any] | None:
+def build_restriction_from_args(args: argparse.Namespace) -> Optional[Dict[str, Any]]:
     """Build a restriction dict from CLI flags, or None if no restriction flags were given."""
     forced_cmd = getattr(args, "forced_command", None)
     from_hosts = getattr(args, "from_hosts", None)
@@ -417,7 +425,7 @@ def build_restriction_from_args(args: argparse.Namespace) -> dict[str, Any] | No
     else:
         restrict_val = bool(restrict_flag)
 
-    rec: dict[str, Any] = {
+    rec: Dict[str, Any] = {
         "restrict": restrict_val,
         "command": validate_config_value("forced-command", forced_cmd) if forced_cmd else None,
         "from": validate_config_value("from-hosts", from_hosts) if from_hosts else None,
@@ -430,7 +438,7 @@ def build_restriction_from_args(args: argparse.Namespace) -> dict[str, Any] | No
 # PKCS#11 Smartcard / Token Helpers
 # ---------------------------------------------------------------------------
 
-DEFAULT_PKCS11_PROVIDERS: tuple[str, ...] = (
+DEFAULT_PKCS11_PROVIDERS: Tuple[str, ...] = (
     "/usr/lib64/pkcs11/opensc-pkcs11.so",
     "/usr/lib64/opensc-pkcs11.so",
     "/usr/lib/x86_64-linux-gnu/opensc-pkcs11.so",
@@ -438,7 +446,7 @@ DEFAULT_PKCS11_PROVIDERS: tuple[str, ...] = (
     "/usr/lib64/pkcs11/libkryoptic_pkcs11.so",
 )
 
-PKCS11_KEYGEN_TYPE_MAP: dict[str, tuple[str, str]] = {
+PKCS11_KEYGEN_TYPE_MAP: Dict[str, Tuple[str, str]] = {
     "ed25519": ("EC:edwards25519", "ed25519"),
     "ecdsa-256": ("EC:prime256v1", "ed25519"),
     "ecdsa-384": ("EC:secp384r1", "ed25519"),
@@ -447,7 +455,7 @@ PKCS11_KEYGEN_TYPE_MAP: dict[str, tuple[str, str]] = {
 }
 
 
-def resolve_pkcs11_provider(explicit: str | None = None) -> Path:
+def resolve_pkcs11_provider(explicit: Optional[str] = None) -> Path:
     """Resolve and validate a PKCS#11 provider shared library path."""
     candidate = explicit or os.environ.get("SSH_KEYMGR_PKCS11_PROVIDER")
     if candidate:
@@ -465,14 +473,14 @@ def resolve_pkcs11_provider(explicit: str | None = None) -> Path:
     )
 
 
-def enumerate_pkcs11_keys(provider: Path) -> list[dict[str, Any]]:
+def enumerate_pkcs11_keys(provider: Path) -> List[Dict[str, Any]]:
     """Enumerate SSH-compatible public keys exposed by a PKCS#11 provider via `ssh-keygen -D`."""
     proc = run_cmd(["ssh-keygen", "-D", str(provider)], capture=True, check=False)
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "").strip()
         raise KeyMgrError(f"Failed to enumerate PKCS#11 keys from {provider}: {detail}")
 
-    results: list[dict[str, Any]] = []
+    results: List[Dict[str, Any]] = []
     for idx, raw_line in enumerate(proc.stdout.splitlines(), start=1):
         line = raw_line.strip()
         if not line or line.startswith("#"):
@@ -498,7 +506,7 @@ def enumerate_pkcs11_keys(provider: Path) -> list[dict[str, Any]]:
             check=False,
             input_text=line + "\n",
         )
-        bits: int | None = None
+        bits: Optional[int] = None
         fingerprint = ""
         key_type = algo.upper()
         if fp_proc.returncode == 0 and fp_proc.stdout.strip():
@@ -524,11 +532,11 @@ def enumerate_pkcs11_keys(provider: Path) -> list[dict[str, Any]]:
 
 
 def select_pkcs11_key(
-    keys: list[dict[str, Any]],
+    keys: List[Dict[str, Any]],
     *,
-    index: int | None = None,
-    match: str | None = None,
-) -> dict[str, Any]:
+    index: Optional[int] = None,
+    match: Optional[str] = None,
+) -> Dict[str, Any]:
     """Select one key from `enumerate_pkcs11_keys()` by 1-based index or substring match."""
     if not keys:
         raise KeyMgrError("No SSH-compatible public keys found on the PKCS#11 token.")
@@ -574,7 +582,7 @@ def infer_profile_from_algo(algo: str) -> str:
     return "ed25519"
 
 
-def inspect_cert_file(cert_path: Path) -> dict[str, Any]:
+def inspect_cert_file(cert_path: Path) -> Dict[str, Any]:
     """Inspect an OpenSSH certificate (-cert.pub) via `ssh-keygen -L`."""
     if not cert_path.exists():
         return {"exists": False}
@@ -583,7 +591,7 @@ def inspect_cert_file(cert_path: Path) -> dict[str, Any]:
         return {"exists": True, "valid_format": False, "raw": proc.stderr.strip()}
 
     raw = proc.stdout
-    info: dict[str, Any] = {
+    info: Dict[str, Any] = {
         "exists": True,
         "valid_format": True,
         "raw": raw,
@@ -636,16 +644,26 @@ def inspect_cert_file(cert_path: Path) -> dict[str, Any]:
 # Remote Capability Probing (RFC 8308 ext-info / KEXINIT)
 # ---------------------------------------------------------------------------
 
-@dataclasses.dataclass
 class ProbeResult:
-    target: str
-    remote_software: str | None = None
-    negotiated_kex: str | None = None
-    server_kex_algs: list[str] = dataclasses.field(default_factory=list)
-    server_host_key_algs: list[str] = dataclasses.field(default_factory=list)
-    server_sig_algs: list[str] = dataclasses.field(default_factory=list)
-    ext_info_received: bool = False
-    error: str | None = None
+    def __init__(
+        self,
+        target: str,
+        remote_software: Optional[str] = None,
+        negotiated_kex: Optional[str] = None,
+        server_kex_algs: Optional[List[str]] = None,
+        server_host_key_algs: Optional[List[str]] = None,
+        server_sig_algs: Optional[List[str]] = None,
+        ext_info_received: bool = False,
+        error: Optional[str] = None,
+    ) -> None:
+        self.target = target
+        self.remote_software = remote_software
+        self.negotiated_kex = negotiated_kex
+        self.server_kex_algs: List[str] = list(server_kex_algs) if server_kex_algs else []
+        self.server_host_key_algs: List[str] = list(server_host_key_algs) if server_host_key_algs else []
+        self.server_sig_algs: List[str] = list(server_sig_algs) if server_sig_algs else []
+        self.ext_info_received = ext_info_received
+        self.error = error
 
 
 def parse_ssh_probe_output(target: str, stderr: str) -> ProbeResult:
@@ -705,7 +723,7 @@ def parse_ssh_probe_output(target: str, stderr: str) -> ProbeResult:
     return result
 
 
-def parse_openssh_version(remote_software: str | None) -> tuple[int, int] | None:
+def parse_openssh_version(remote_software: Optional[str]) -> Optional[Tuple[int, int]]:
     """Extract (major, minor) from an OpenSSH banner like 'OpenSSH_10.6' or 'OpenSSH_10.6p1'."""
     if not remote_software:
         return None
@@ -717,15 +735,15 @@ def parse_openssh_version(remote_software: str | None) -> tuple[int, int] | None
 
 def evaluate_probe(
     probe: ProbeResult,
-    policy: dict[str, Any],
-    local_supported: set[str],
-    resource: dict[str, Any] | None = None,
-    preset: ResourcePreset | None = None,
-    keys_map: dict[str, Any] | None = None,
-) -> dict[str, Any]:
+    policy: Dict[str, Any],
+    local_supported: Set[str],
+    resource: Optional[Dict[str, Any]] = None,
+    preset: Optional[ResourcePreset] = None,
+    keys_map: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
     """Evaluate a ProbeResult against local OpenSSH support, profiles, preset docs, and policy."""
     server_sigs = set(probe.server_sig_algs)
-    profile_status: dict[str, dict[str, Any]] = {}
+    profile_status: Dict[str, Dict[str, Any]] = {}
     used_preset_fallback = False
 
     for pname, prof in PROFILES.items():
@@ -733,7 +751,7 @@ def evaluate_probe(
         source = "server-sig-algs"
         if probe.server_sig_algs:
             matched_algs = [a for a in prof.sig_algs if a in server_sigs]
-            server_ok: bool | None = bool(matched_algs)
+            server_ok: Optional[bool] = bool(matched_algs)
         elif preset is not None:
             matched_algs = []
             server_ok = pname in preset.supported_profiles
@@ -764,7 +782,7 @@ def evaluate_probe(
         }
 
     # Best mutually compatible software profile
-    best_software: str | None = None
+    best_software: Optional[str] = None
     for pname in SOFTWARE_PROFILE_RANK:
         if profile_status[pname]["verdict"] == "COMPATIBLE":
             best_software = pname
@@ -780,8 +798,8 @@ def evaluate_probe(
     target_profile = (resource.get("profile") if resource else None) or policy_default
     target_verdict = profile_status[target_profile]["verdict"]
 
-    warnings: list[str] = []
-    recommendations: list[str] = []
+    warnings: List[str] = []
+    recommendations: List[str] = []
 
     if probe.error and not used_preset_fallback:
         warnings.append(f"Handshake failed: {probe.error}")
@@ -839,7 +857,7 @@ def evaluate_probe(
             )
 
         if resource and best_software:
-            active_profs: set[str] = set()
+            active_profs: Set[str] = set()
             if keys_map is not None:
                 for kn in resource.get("key_names", []):
                     ap = ((keys_map.get(kn) or {}).get("active_key") or {}).get("profile")
@@ -921,7 +939,7 @@ class KeyManager:
             self.save_inventory(data)
             self.write_ssh_config(data)
 
-    def load_inventory(self) -> dict[str, Any]:
+    def load_inventory(self) -> Dict[str, Any]:
         if not self.inventory_path.exists():
             self.init_storage()
         with self.inventory_path.open("r", encoding="utf-8") as fh:
@@ -935,11 +953,11 @@ class KeyManager:
         data.setdefault("resources", {})
         return data
 
-    def save_inventory(self, data: dict[str, Any]) -> None:
+    def save_inventory(self, data: Dict[str, Any]) -> None:
         content = json.dumps(data, indent=2, sort_keys=True) + "\n"
         atomic_write(self.inventory_path, content, mode=0o600)
 
-    def resources_using_key(self, data: dict[str, Any], key_name: str) -> list[str]:
+    def resources_using_key(self, data: Dict[str, Any], key_name: str) -> List[str]:
         return sorted(
             rname for rname, res in data["resources"].items()
             if key_name in res.get("key_names", [])
@@ -947,10 +965,10 @@ class KeyManager:
 
     def resolve_key_target(
         self,
-        data: dict[str, Any],
+        data: Dict[str, Any],
         target: str,
-        explicit_key: str | None = None,
-    ) -> tuple[str, list[str]]:
+        explicit_key: Optional[str] = None,
+    ) -> Tuple[str, List[str]]:
         """Resolve a key name from either a key name or a resource name (+ optional --key)."""
         if explicit_key:
             kname = validate_resource_name(explicit_key)
@@ -983,7 +1001,7 @@ class KeyManager:
 
         raise KeyMgrError(f"Unknown key or resource: {target}")
 
-    def render_ssh_config(self, data: dict[str, Any]) -> str:
+    def render_ssh_config(self, data: Dict[str, Any]) -> str:
         lines = [
             "# Managed by ssh-keymgr — DO NOT EDIT MANUALLY.",
             f"# Generated at {utc_now_iso()}",
@@ -1011,7 +1029,7 @@ class KeyManager:
             # so OpenSSH automatically prefers it as soon as the remote accepts
             # it, while active (old) key remains as a seamless fallback.
             uses_pq_hybrid = False
-            pkcs11_providers: list[str] = []
+            pkcs11_providers: List[str] = []
             for kname in res.get("key_names", []):
                 kobj = keys_map.get(kname)
                 if not kobj:
@@ -1051,7 +1069,7 @@ class KeyManager:
 
         return "\n".join(lines)
 
-    def write_ssh_config(self, data: dict[str, Any]) -> None:
+    def write_ssh_config(self, data: Dict[str, Any]) -> None:
         atomic_write(self.ssh_config_path, self.render_ssh_config(data), mode=0o600)
 
     def generate_key(
@@ -1062,9 +1080,9 @@ class KeyManager:
         *,
         kdf_rounds: int,
         no_passphrase: bool = False,
-        extra_keygen_args: list[str] | None = None,
-        target_dir: Path | None = None,
-    ) -> dict[str, Any]:
+        extra_keygen_args: Optional[List[str]] = None,
+        target_dir: Optional[Path] = None,
+    ) -> Dict[str, Any]:
         if profile_name not in PROFILES:
             raise KeyMgrError(
                 f"Unknown profile {profile_name!r}. Available: {', '.join(PROFILES)}"
@@ -1130,7 +1148,7 @@ class KeyManager:
             "created_at": utc_now_iso(),
         }
 
-    def next_version(self, resource: dict[str, Any]) -> int:
+    def next_version(self, resource: Dict[str, Any]) -> int:
         versions = [0]
         for slot in ("active_key", "pending_key"):
             if resource.get(slot):
@@ -1278,7 +1296,7 @@ class KeyManager:
                 f"{active.get('key_type', '?'):<16} {age_days:<7} {state:<20} {used_by}"
             )
 
-    def _dispose_key_files(self, kobj: dict[str, Any], *, delete_files: bool = False) -> None:
+    def _dispose_key_files(self, kobj: Dict[str, Any], *, delete_files: bool = False) -> None:
         """Archive (default) or delete managed key/cert files for a key entry."""
         for slot in ("active_key", "pending_key"):
             rec = kobj.get(slot)
@@ -1336,7 +1354,7 @@ class KeyManager:
             raise KeyMgrError(f"Unknown resource: {rname}")
 
         res = data["resources"][rname]
-        changed: list[str] = []
+        changed: List[str] = []
 
         if args.hostname is not None:
             res["hostname"] = validate_config_value("hostname", args.hostname)
@@ -1436,8 +1454,8 @@ class KeyManager:
         res = data["resources"].pop(rname)
         knames = list(res.get("key_names", []))
 
-        unused_keys: list[str] = []
-        shared_keys: list[tuple[str, list[str]]] = []
+        unused_keys: List[str] = []
+        shared_keys: List[Tuple[str, List[str]]] = []
         for kname in knames:
             if kname not in data["keys"]:
                 continue
@@ -1475,8 +1493,8 @@ class KeyManager:
         res = data["resources"][rname]
         preset = resolve_preset(res.get("preset"), res.get("hostname"))
 
-        attached: list[str] = list(res.get("key_names", []))
-        newly_added: list[str] = []
+        attached: List[str] = list(res.get("key_names", []))
+        newly_added: List[str] = []
         for raw_kname in args.keys:
             kname = validate_resource_name(raw_kname)
             if kname not in data["keys"]:
@@ -1509,7 +1527,7 @@ class KeyManager:
         if rname not in data["resources"]:
             raise KeyMgrError(f"Unknown resource: {rname}")
         res = data["resources"][rname]
-        attached: list[str] = list(res.get("key_names", []))
+        attached: List[str] = list(res.get("key_names", []))
         if kname not in attached:
             raise KeyMgrError(f"Key '{kname}' is not attached to resource '{rname}'.")
         if len(attached) == 1 and not args.force:
@@ -1554,8 +1572,8 @@ class KeyManager:
         extra_cfg = [validate_config_value("extra-config", item) for item in (args.extra_config or [])]
 
         now = utc_now_iso()
-        key_names: list[str] = []
-        created_key_rec: dict[str, Any] | None = None
+        key_names: List[str] = []
+        created_key_rec: Optional[Dict[str, Any]] = None
 
         if args.keys:
             for raw_kname in args.keys:
@@ -1594,7 +1612,7 @@ class KeyManager:
             }
             key_names.append(name)
 
-        key_restrictions: dict[str, Any] = {}
+        key_restrictions: Dict[str, Any] = {}
         restriction = build_restriction_from_args(args)
         if restriction is not None:
             scope_key = getattr(args, "restrict_key", None)
@@ -1751,14 +1769,14 @@ class KeyManager:
 
     def audit_key(
         self,
-        kobj: dict[str, Any],
-        policy: dict[str, Any],
+        kobj: Dict[str, Any],
+        policy: Dict[str, Any],
         *,
-        desired_profile_name: str | None = None,
-        preset: ResourcePreset | None = None,
-    ) -> list[tuple[str, str]]:
+        desired_profile_name: Optional[str] = None,
+        preset: Optional[ResourcePreset] = None,
+    ) -> List[Tuple[str, str]]:
         """Return list of (severity, message) findings for a single managed key."""
-        findings: list[tuple[str, str]] = []
+        findings: List[Tuple[str, str]] = []
         active = kobj.get("active_key")
         if not active:
             findings.append(("ERROR", f"Key '{kobj['name']}' has no active key configured."))
@@ -1838,7 +1856,7 @@ class KeyManager:
             elif cinfo.get("valid_to") and cinfo["valid_to"] != "forever":
                 try:
                     # ssh-keygen -L prints local naive ISO timestamps (YYYY-MM-DDTHH:MM:SS)
-                    valid_to = dt.datetime.fromisoformat(cinfo["valid_to"])
+                    valid_to = parse_iso_dt(cinfo["valid_to"])
                     now_local = dt.datetime.now()
                     remaining = valid_to - now_local
                     if remaining.total_seconds() <= 0:
@@ -1857,7 +1875,7 @@ class KeyManager:
 
         return findings
 
-    def audit_resource(self, res: dict[str, Any], data: dict[str, Any]) -> list[tuple[str, str]]:
+    def audit_resource(self, res: Dict[str, Any], data: Dict[str, Any]) -> List[Tuple[str, str]]:
         """Return list of (severity, message) findings for a resource and all its attached keys."""
         policy = data["policy"]
         keys_map = data.get("keys", {})
@@ -1866,7 +1884,7 @@ class KeyManager:
             return [("ERROR", "No keys attached to resource.")]
 
         preset = resolve_preset(res.get("preset"), res.get("hostname"))
-        findings: list[tuple[str, str]] = []
+        findings: List[Tuple[str, str]] = []
         for kname in knames:
             kobj = keys_map.get(kname)
             if not kobj:
@@ -1941,10 +1959,10 @@ class KeyManager:
     def _save_pkcs11_key_record(
         self,
         kname: str,
-        selected: dict[str, Any],
+        selected: Dict[str, Any],
         version: int,
         profile_name: str,
-    ) -> dict[str, Any]:
+    ) -> Dict[str, Any]:
         """Persist the exported PKCS#11 public key into keys/ and build a key record."""
         ensure_private_dir(self.keys_dir)
         stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d")
@@ -2142,13 +2160,13 @@ class KeyManager:
 
     def _ssh_base_args(
         self,
-        res: dict[str, Any],
-        identity_file: str | None = None,
+        res: Dict[str, Any],
+        identity_file: Optional[str] = None,
         *,
-        profile: str | None = None,
+        profile: Optional[str] = None,
         batch_mode: bool = True,
-        pkcs11_provider: str | None = None,
-    ) -> list[str]:
+        pkcs11_provider: Optional[str] = None,
+    ) -> List[str]:
         cmd = ["ssh"]
         if pkcs11_provider:
             cmd.extend(["-I", pkcs11_provider])
@@ -2185,7 +2203,7 @@ class KeyManager:
                 "Add the public key manually, or pass --force if it supports SSH authorized_keys."
             )
 
-        auth_key_path: str | None = None
+        auth_key_path: Optional[str] = None
         if args.auth_key:
             resolved_auth = Path(args.auth_key).expanduser().resolve()
             if not resolved_auth.exists():
@@ -2220,7 +2238,7 @@ class KeyManager:
             slot_label = "pending" if pending else "active"
 
             if auth_key_path is not None:
-                conn_identity: str | None = auth_key_path
+                conn_identity: Optional[str] = auth_key_path
                 auth_desc = f"specified auth key {auth_key_path}"
             elif args.default_auth:
                 conn_identity = None
@@ -2420,9 +2438,9 @@ class KeyManager:
         self,
         *,
         hostname: str,
-        user: str | None = None,
+        user: Optional[str] = None,
         port: int = 22,
-        proxy_jump: str | None = None,
+        proxy_jump: Optional[str] = None,
         accept_new: bool = False,
         timeout: int = 10,
     ) -> ProbeResult:
@@ -2456,7 +2474,7 @@ class KeyManager:
         policy = data["policy"]
         local_supported = supported_key_types()
 
-        targets: list[tuple[str | None, dict[str, Any] | None, str, str | None, int, str | None, ResourcePreset | None]] = []
+        targets: Optional[List[Tuple[str], Optional[Dict[str, Any]], Optional[str, str], Optional[int, str], Optional[ResourcePreset]]] = []
         if args.all:
             if not data["resources"]:
                 print("No managed resources to probe.")
@@ -2505,7 +2523,7 @@ class KeyManager:
         else:
             raise KeyMgrError("Specify a managed resource name, --all, --preset <name>, or --hostname <host>.")
 
-        reports: list[dict[str, Any]] = []
+        reports: List[Dict[str, Any]] = []
         exit_code = 0
 
         for name, res, hostname, user, port, proxy_jump, preset in targets:
@@ -2637,7 +2655,7 @@ class KeyManager:
         if ca_name not in data["cas"]:
             raise KeyMgrError(f"Unknown SSH CA: {ca_name}")
         ca = data["cas"][ca_name]
-        pubs: list[str] = []
+        pubs: List[str] = []
         if ca.get("pending_key"):
             pubs.append(read_public_key(Path(ca["pending_key"]["path"])))
         if ca.get("active_key") and (args.all_active or not ca.get("pending_key") or not args.pending_only):
@@ -2754,7 +2772,7 @@ class KeyManager:
         principals = validate_config_value("principals", args.principals)
         validity = validate_config_value("validity", args.validity)
 
-        kobj: dict[str, Any] | None = None
+        kobj: Optional[Dict[str, Any]] = None
         slot = "pending_key" if args.pending else "active_key"
         if args.pub_file:
             pub_path = Path(args.pub_file).expanduser().resolve()
@@ -2866,7 +2884,7 @@ class KeyManager:
             cmd.append("-u")
         cmd.extend(["-s", str(ca_pub)])
 
-        tmp_spec: Path | None = None
+        tmp_spec: Optional[Path] = None
         try:
             if args.serial is not None:
                 fd, tmp_name = tempfile.mkstemp(prefix=".krl-spec-", dir=str(self.cas_dir))
@@ -2930,7 +2948,7 @@ class KeyManager:
 # Shell Completion (bash, zsh, fish)
 # ---------------------------------------------------------------------------
 
-FILE_VALUE_OPTIONS: frozenset[str] = frozenset({
+FILE_VALUE_OPTIONS: FrozenSet[str] = frozenset({
     "--base-dir",
     "--key-path",
     "--auth-key",
@@ -2997,7 +3015,7 @@ complete -c ssh-keymgr -f -a '(__ssh_keymgr_complete)'
 """
 
 
-def _load_inventory_readonly(base_dir: Path) -> dict[str, Any]:
+def _load_inventory_readonly(base_dir: Path) -> Dict[str, Any]:
     inv_path = base_dir.expanduser().resolve() / "inventory.json"
     if not inv_path.is_file():
         return {"resources": {}, "keys": {}, "cas": {}}
@@ -3007,7 +3025,7 @@ def _load_inventory_readonly(base_dir: Path) -> dict[str, Any]:
         return {"resources": {}, "keys": {}, "cas": {}}
 
 
-def compute_completions(words: list[str], cword: int, default_base_dir: str) -> list[str]:
+def compute_completions(words: List[str], cword: int, default_base_dir: str) -> List[str]:
     """Compute context-aware completion candidates for the word at index `cword`."""
     if cword < 0:
         return []
@@ -3036,8 +3054,8 @@ def compute_completions(words: list[str], cword: int, default_base_dir: str) -> 
         return ["__FILE__"]
 
     # Locate the active subcommand (first non-option token after argv[0], skipping --base-dir value)
-    cmd_name: str | None = None
-    cmd_idx: int | None = None
+    cmd_name: Optional[str] = None
+    cmd_idx: Optional[int] = None
     i = 1
     while i < min(cword, len(words)):
         tok = words[i]
@@ -3062,7 +3080,7 @@ def compute_completions(words: list[str], cword: int, default_base_dir: str) -> 
     subparser = subparsers_action.choices[cmd_name]
 
     # Map option flags -> action for this subcommand
-    opt_actions: dict[str, argparse.Action] = {}
+    opt_actions: Dict[str, argparse.Action] = {}
     for act in subparser._actions:
         for opt_str in act.option_strings:
             opt_actions[opt_str] = act
@@ -3088,7 +3106,7 @@ def compute_completions(words: list[str], cword: int, default_base_dir: str) -> 
         return sorted(opt for opt in opt_actions if opt.startswith(cur))
 
     # Count positional arguments already provided after `cmd_idx`
-    pos_args: list[str] = []
+    pos_args: List[str] = []
     j = (cmd_idx or 0) + 1
     while j < min(cword, len(words)):
         tok = words[j]
@@ -3111,7 +3129,7 @@ def compute_completions(words: list[str], cword: int, default_base_dir: str) -> 
         "key-rm": "key-remove",
     }.get(cmd_name, cmd_name)
 
-    candidates: list[str] = []
+    candidates: List[str] = []
     if canonical == "completion" and pos_index == 0:
         candidates = ["bash", "zsh", "fish"]
     elif canonical in {"update", "remove", "deploy", "verify", "audit", "probe"} and pos_index == 0:
@@ -3143,7 +3161,7 @@ def compute_completions(words: list[str], cword: int, default_base_dir: str) -> 
 # CLI Definition
 # ---------------------------------------------------------------------------
 
-COMMAND_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
+COMMAND_GROUPS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
     ("Setup & Policy", ("install-config", "completion", "profiles", "presets", "policy")),
     ("Reusable Keys", ("key-add", "key-import", "key-list", "key-remove", "pubkey")),
     ("PKCS#11 Smartcards / Tokens", ("pkcs11-list", "pkcs11-import", "pkcs11-keygen")),
@@ -3168,8 +3186,8 @@ class _GroupedSubcommandFormatter(argparse.HelpFormatter):
                 for sub in action._get_subactions()
                 if sub.help != argparse.SUPPRESS
             }
-            seen: set[str] = set()
-            lines: list[str] = []
+            seen: Set[str] = set()
+            lines: List[str] = []
             width = max((len(name) for name in help_map), default=12) + 2
 
             for title, names in COMMAND_GROUPS:
@@ -3204,7 +3222,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Directory for managed keys, inventory, and generated SSH config (default: ~/.ssh/keymgr).",
     )
 
-    sub = parser.add_subparsers(dest="command", required=True, title=argparse.SUPPRESS, metavar="<command>")
+    sub = parser.add_subparsers(dest="command", title=argparse.SUPPRESS, metavar="<command>")
 
     # profiles
     sub.add_parser("profiles", help="Show supported cryptographic profiles and local OpenSSH capabilities.")
@@ -3521,10 +3539,13 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: Optional[List[str]] = None) -> int:
     os.umask(0o077)
     parser = build_parser()
     args = parser.parse_args(argv)
+    if not args.command:
+        parser.print_help()
+        return 2
     mgr = KeyManager(Path(args.base_dir))
 
     try:

@@ -1,8 +1,6 @@
 #!/usr/bin/env python3
 """Automated test suite for ssh-keymgr (isolated in temporary directories)."""
 
-from __future__ import annotations
-
 import contextlib
 import io
 import json
@@ -12,6 +10,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Dict, List, Optional, Tuple
 from unittest import mock
 
 from ssh_keymgr import cli as ssh_keymgr
@@ -27,11 +26,12 @@ class TestSSHKeyMgr(unittest.TestCase):
     def tearDown(self) -> None:
         self.tmpdir.cleanup()
 
-    def run_cli(self, *args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    def run_cli(self, *args: str, env: Optional[Dict[str, str]] = None) -> subprocess.CompletedProcess:
         return subprocess.run(
             [str(SCRIPT_PATH), "--base-dir", str(self.base_dir), *args],
-            text=True,
-            capture_output=True,
+            universal_newlines=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             check=False,
             env=env,
         )
@@ -99,7 +99,8 @@ class TestSSHKeyMgr(unittest.TestCase):
         subprocess.run(
             ["ssh-keygen", "-t", "rsa", "-b", "2048", "-N", "", "-f", str(legacy_key)],
             check=True,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
         )
 
         # Import it under management targeting ed25519
@@ -295,10 +296,7 @@ class TestSSHKeyMgr(unittest.TestCase):
             ext_info_received=True,
         )
         buf = io.StringIO()
-        with (
-            mock.patch.object(ssh_keymgr.KeyManager, "run_ssh_probe", return_value=fake_probe),
-            contextlib.redirect_stdout(buf),
-        ):
+        with mock.patch.object(ssh_keymgr.KeyManager, "run_ssh_probe", return_value=fake_probe), contextlib.redirect_stdout(buf):
             rc = ssh_keymgr.main(["--base-dir", str(self.base_dir), "probe", "app-srv", "--json"])
 
         self.assertEqual(rc, 0)
@@ -342,10 +340,7 @@ class TestSSHKeyMgr(unittest.TestCase):
             ext_info_received=False,
         )
         buf = io.StringIO()
-        with (
-            mock.patch.object(ssh_keymgr.KeyManager, "run_ssh_probe", return_value=codeberg_probe),
-            contextlib.redirect_stdout(buf),
-        ):
+        with mock.patch.object(ssh_keymgr.KeyManager, "run_ssh_probe", return_value=codeberg_probe), contextlib.redirect_stdout(buf):
             rc = ssh_keymgr.main(["--base-dir", str(self.base_dir), "probe", "my-codeberg", "--json"])
 
         self.assertEqual(rc, 0)
@@ -481,8 +476,9 @@ class TestSSHKeyMgr(unittest.TestCase):
         self.assertTrue(krl_path.exists())
         q_proc = subprocess.run(
             ["ssh-keygen", "-Q", "-f", str(krl_path), str(cert_path)],
-            text=True,
-            capture_output=True,
+            universal_newlines=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             check=False,
         )
         self.assertNotEqual(q_proc.returncode, 0)
@@ -528,7 +524,7 @@ class TestSSHKeyMgr(unittest.TestCase):
         old_key = Path(self.tmpdir.name) / "old_unmanaged_id"
         old_key.write_text("dummy", encoding="utf-8")
 
-        recorded: list[tuple[list[str], str | None]] = []
+        recorded: List[Tuple[List[str], Optional[str]]] = []
 
         def fake_run_cmd(cmd, *, capture=True, check=True, input_text=None):
             recorded.append((list(cmd), input_text))
@@ -658,7 +654,13 @@ class TestSSHKeyMgr(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertIn(marker, r.stdout)
             if shell == "bash":
-                chk = subprocess.run(["bash", "-n"], input=r.stdout, text=True, capture_output=True)
+                chk = subprocess.run(
+                    ["bash", "-n"],
+                    input=r.stdout,
+                    universal_newlines=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
                 self.assertEqual(chk.returncode, 0, chk.stderr)
 
         # 2. Populate inventory with a CA, two reusable keys, and a resource
@@ -721,7 +723,8 @@ class TestSSHKeyMgr(unittest.TestCase):
             ],
             env=p11_env,
             check=True,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
         )
         subprocess.run(
             [
@@ -730,7 +733,8 @@ class TestSSHKeyMgr(unittest.TestCase):
             ],
             env=p11_env,
             check=True,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
         )
 
         # 1. Generate an Ed25519 keypair on Kryoptic via ssh-keymgr pkcs11-keygen
@@ -756,7 +760,8 @@ class TestSSHKeyMgr(unittest.TestCase):
             ],
             env=p11_env,
             check=True,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
         )
         r_list = self.run_cli("pkcs11-list", "--provider", str(kryoptic_so), env=p11_env)
         self.assertEqual(r_list.returncode, 0, r_list.stderr)
@@ -860,7 +865,7 @@ class TestSSHKeyMgr(unittest.TestCase):
         self.assertTrue(pk_adm.stdout.startswith("ssh-ed25519 "))
 
         # deploy sends restricted line for backup-k and unrestricted for admin-k
-        sent: list[str] = []
+        sent: List[str] = []
 
         def fake_run_cmd(cmd, *, capture=True, check=True, input_text=None):
             if input_text:
