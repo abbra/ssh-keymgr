@@ -1,14 +1,18 @@
 #
 # FreeIPA Client Plugin: Per-user SSH Resource convenience overrides
 #
-# Allows passing a local `.pub` file path to --activepubkey / --pubkey on the
-# CLI (reading the public key text client-side before sending to the IPA server).
+# Allows passing a local `.pub` / `-cert.pub` file path OR a `pkcs11:<selector>`
+# token selector (with `--pkcs11provider`) to `--activepubkey`, `--pubkey`, and
+# `--cert` on the CLI, reading public key material client-side before sending
+# to the IPA server.
 #
 # Drop into: /usr/lib/python3.*/site-packages/ipaclient/plugins/usersshresource.py
 #
 
 from __future__ import annotations
 
+import re
+import subprocess
 from pathlib import Path
 
 from ipaclient.frontend import MethodOverride
@@ -25,6 +29,65 @@ def _maybe_read_pubkey_file(value: str | None) -> str | None:
     if candidate.is_file():
         return candidate.read_text(encoding="utf-8").strip()
     return value
+
+
+def _extract_pkcs11_pubkey(provider: str, selector: str) -> tuple[str, str]:
+    """Extract (pubkey_line, pkcs11_uri) from a local PKCS#11 token via `ssh-keygen -D`."""
+    proc = subprocess.run(
+        ["ssh-keygen", "-D", str(Path(provider).expanduser().resolve())],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()
+        raise ValueError(f"Failed to read PKCS#11 provider '{provider}': {detail}")
+
+    lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+    if not lines:
+        raise ValueError(f"No SSH public keys found on PKCS#11 provider '{provider}'.")
+
+    chosen: str | None = None
+    if selector.isdigit():
+        idx = int(selector)
+        if 1 <= idx <= len(lines):
+            chosen = lines[idx - 1]
+        else:
+            raise ValueError(f"PKCS#11 key index {idx} out of range (1..{len(lines)}).")
+    elif selector:
+        needle = selector.lower()
+        matches = [ln for ln in lines if needle in ln.lower()]
+        if len(matches) == 1:
+            chosen = matches[0]
+        elif not matches:
+            raise ValueError(f"No PKCS#11 key matched '{selector}' on '{provider}'.")
+        else:
+            raise ValueError(f"Multiple PKCS#11 keys matched '{selector}'; pass a 1-based index.")
+    elif len(lines) == 1:
+        chosen = lines[0]
+    else:
+        raise ValueError(f"Multiple PKCS#11 keys found ({len(lines)}); specify pkcs11:<index|label>.")
+
+    m_uri = re.search(r"(pkcs11:\S+)", chosen)
+    return chosen, (m_uri.group(1) if m_uri else "")
+
+
+def _resolve_key_input(value: str | None, options: dict) -> str | None:
+    """Resolve raw key text, local .pub file path, or pkcs11:<selector>."""
+    if not value:
+        return value
+    if value.startswith("pkcs11:"):
+        provider = options.get("ipasshkeypkcs11provider")
+        if not provider:
+            raise ValueError("--pkcs11provider is required when using a pkcs11: selector.")
+        selector = value[len("pkcs11:") :]
+        pubkey, uri = _extract_pkcs11_pubkey(provider, selector)
+        if uri and not options.get("ipasshkeypkcs11uri"):
+            options["ipasshkeypkcs11uri"] = uri
+        if "ipasshkeystorage" not in options:
+            options["ipasshkeystorage"] = "pkcs11"
+        return pubkey
+    return _maybe_read_pubkey_file(value)
 
 
 @register(override=True, no_fail=True)
@@ -58,8 +121,8 @@ class usersshresource_rotate(MethodOverride):
 class usersshkey_add(MethodOverride):
     def forward(self, *keys, **options):
         if "ipasshkeyactivepubkey" in options:
-            options["ipasshkeyactivepubkey"] = _maybe_read_pubkey_file(
-                options["ipasshkeyactivepubkey"]
+            options["ipasshkeyactivepubkey"] = _resolve_key_input(
+                options["ipasshkeyactivepubkey"], options
             )
         return super().forward(*keys, **options)
 
@@ -69,7 +132,7 @@ class usersshkey_mod(MethodOverride):
     def forward(self, *keys, **options):
         for attr in ("ipasshkeyactivepubkey", "ipasshkeypendingpubkey"):
             if attr in options:
-                options[attr] = _maybe_read_pubkey_file(options[attr])
+                options[attr] = _resolve_key_input(options[attr], options)
         return super().forward(*keys, **options)
 
 
@@ -77,7 +140,7 @@ class usersshkey_mod(MethodOverride):
 class usersshkey_rotate(MethodOverride):
     def forward(self, *keys, **options):
         if "pubkey" in options:
-            options["pubkey"] = _maybe_read_pubkey_file(options["pubkey"])
+            options["pubkey"] = _resolve_key_input(options["pubkey"], options)
         return super().forward(*keys, **options)
 
 
