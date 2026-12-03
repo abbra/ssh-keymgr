@@ -1,0 +1,78 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    strategy:
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tools
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get install -y --no-install-recommends openssh-client
+      - name: Unit tests
+        run: python3 -m unittest -v test_ssh_keymgr.py
+
+  unit-fedora:
+    runs-on: ubuntu-24.04
+    container:
+      image: registry.fedoraproject.org/fedora:latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install OpenSSH, Kryoptic PKCS#11, and FreeIPA client libs
+        run: |
+          dnf install -y --setopt=install_weak_deps=False \
+            openssh-clients opensc kryoptic python3-ipalib python3-ipaclient
+      - name: ssh-keymgr tests (with Kryoptic PKCS#11)
+        run: python3 -m unittest -v test_ssh_keymgr.py
+      - name: FreeIPA plugin tests (with ipalib & Kryoptic PKCS#11)
+        run: python3 -m unittest -v freeipa-plugin/test_usersshresource.py
+
+  unit-macos:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unit tests
+        run: python3 -m unittest -v test_ssh_keymgr.py
+
+  packaging:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build, install and smoke-test the package
+        run: |
+          python3 -m venv "$HOME/pkg-venv"
+          "$HOME/pkg-venv/bin/pip" install --quiet .
+          "$HOME/pkg-venv/bin/ssh-keymgr" --help >/dev/null
+          "$HOME/pkg-venv/bin/ssh-keymgr" profiles >/dev/null
+          "$HOME/pkg-venv/bin/ssh-keymgr" presets >/dev/null
+          "$HOME/pkg-venv/bin/ssh-keymgr" completion bash | bash -n
+          "$HOME/pkg-venv/bin/python" - <<'PY'
+          import os
+          import ssh_keymgr
+
+          plugin_dir = ssh_keymgr.get_freeipa_plugin_dir()
+          assert plugin_dir.is_dir(), plugin_dir
+          assert (plugin_dir / "schema" / "90-ipa-sshresource.ldif").is_file()
+          assert (plugin_dir / "ipaserver" / "plugins" / "usersshresource.py").is_file()
+          print("installed freeipa-plugin dir:", plugin_dir)
+          PY
