@@ -44,6 +44,12 @@ Inspect supported profiles on your machine:
 # Standard SSH host (generates a dedicated key automatically)
 ./ssh-keymgr add prod-app --hostname app.example.com --user deploy
 
+# Push the newly created key to the host without importing old keys:
+#   - using your existing ssh-agent / default keys / GSSAPI:
+./ssh-keymgr deploy prod-app --verify
+#   - or using a specific existing unmanaged private key (add --interactive if it has a passphrase):
+./ssh-keymgr deploy prod-app --auth-key ~/.ssh/id_rsa_old --interactive --verify
+
 # Create reusable keys (e.g. primary + backup) and reuse them across multiple resources
 ./ssh-keymgr key-add work-primary --profile ed25519-sk
 ./ssh-keymgr key-add work-backup --profile ed25519
@@ -165,13 +171,14 @@ When recommendations evolve (for example, moving your default from `ed25519` to 
 | `policy` | View or update global default profile, max key age, and KDF rounds |
 | `key-add` / `key-import` | Create or import a standalone reusable named key |
 | `key-list` | List all reusable keys, rotation state, and which resources use them |
+| `key-remove` | Remove a reusable key (archives managed files by default, or `--delete-files`) |
 | `attach` / `detach` | Attach or detach reusable keys on a resource |
 | `add` / `import` | Register a resource (dedicated key or reusing `--key`, optional `--preset`) |
-| `list` | List managed resources, attached keys, and rotation state |
+| `list` / `update` / `remove` | List, modify properties of, or delete managed resources |
 | `audit` | Audit keys for strength, permissions, age, passphrase, and policy/preset compliance |
 | `probe` | Detect remote server key/KEX capabilities against local policy (with preset fallback) |
 | `rotate` | Phase 1: generate new key version and enable dual-key fallback on all affected resources |
-| `deploy` | Phase 1b: install pending public key on an SSH host via the existing active key |
+| `deploy` | Install active (bootstrap) or pending (rotation) public key(s) via `--auth-key`, default SSH auth, or active key |
 | `verify` | Phase 2: verify authentication strictly with the pending (or active) key |
 | `finalize` | Phase 3: promote pending key to active, archive old key, optionally clean remote host |
 | `rollback` | Cancel a pending rotation while keeping the existing active key intact |
