@@ -16,7 +16,7 @@ A FreeIPA server + client plugin that lets each IPA user maintain their own coll
 - `schema/90-ipa-sshresource.ldif` — 389-ds schema defining `ipaUserSshResource`, `ipaUserSshKey`, `ipaSshCA`, and their attributes (`ipaSshResourcePreset`, `ipaSshResourceKeyRef`, `ipaSshKeyCert*`, etc.). *(Replace placeholder PEN `99999` with your organization's IANA Private Enterprise Number before production use.)*
 - `updates/90-ipa-sshresource.update` — `cn=sshcas,cn=etc,$SUFFIX` container, self-service ACIs on `cn=users,cn=accounts,$SUFFIX`, and indexes on `ipaSshResourceOwner` and `ipaSshKeyOwner`.
 - `ipaserver/plugins/usersshresource.py` — Server plugin providing `usersshresource-*`, `usersshkey-*` (including `usersshkey-setcert`), and `sshca-{add,mod,del,show,find,rotate,finalize,rollback,trustedkeys}`.
-- `ipaclient/plugins/usersshresource.py` — Client plugin overrides allowing `.pub` / `-cert.pub` file paths to be passed directly to `--activepubkey`, `--pubkey`, and `--cert`.
+- `ipaclient/plugins/usersshresource.py` — Client plugin overrides allowing `.pub` / `-cert.pub` file paths or `pkcs11:<label|index>` smartcard selectors (with `--pkcs11provider`) to be passed directly to `--activepubkey`, `--pubkey`, and `--cert`.
 - `test_usersshresource.py` — Unit tests.
 
 ## Installation (on FreeIPA Servers)
@@ -97,6 +97,21 @@ ipa usersshresource-finalize alice corp-hosts
 # Or mark a reusable key with --syncipa=true so SSSD delivers it across all enrolled hosts
 ipa usersshkey-add alice corp-yubikey --profile=ed25519-sk --syncipa=true \
   --activepubkey=~/.ssh/keymgr/keys/corp-yubikey_ed25519-sk_20261203_v1.pub
+
+# Or register a PKCS#11 smartcard/token key (client plugin extracts public key & URI via ssh-keygen -D)
+ipa usersshkey-add alice corp-smartcard \
+  --storage=pkcs11 \
+  --pkcs11provider=/usr/lib64/pkcs11/opensc-pkcs11.so \
+  --activepubkey=pkcs11:1 \
+  --syncipa=true
+
+# Restrict a specific key on an IPA-enrolled resource to a forced command
+# (SSSD delivers `restrict,command="..." <pubkey>` via ipasshpubkey)
+ipa usersshresource-add alice backup-hosts \
+  --hostname='*.backup.example' \
+  --deploymethod=ipa \
+  --key=yubikey-main --key=yubikey-backup \
+  --keyoption='yubikey-backup:restrict,command="/usr/local/bin/run-backup"'
 
 # List your resources (includes keys UI URL & fingerprints)
 ipa usersshresource-find alice
