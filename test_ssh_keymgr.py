@@ -101,6 +101,9 @@ class TestSSHKeyMgr(unittest.TestCase):
         aud = self.run_cli("audit", "pq-server")
         self.assertEqual(aud.returncode, 0, aud.stdout + aud.stderr)
 
+        ssh_cfg = (self.base_dir / "ssh_config").read_text(encoding="utf-8")
+        self.assertIn("PubkeyAcceptedAlgorithms +ssh-mldsa44-ed25519,ssh-mldsa44-ed25519-cert", ssh_cfg)
+
     def test_import_weak_rsa_rotate_rollback_finalize(self) -> None:
         # Generate a weak 2048-bit RSA key to simulate an old existing key
         legacy_key = Path(self.tmpdir.name) / "legacy_id_rsa"
@@ -231,6 +234,23 @@ class TestSSHKeyMgr(unittest.TestCase):
         self.assertEqual(rep["best_software_profile"], "pq-hybrid")
         self.assertEqual(rep["profiles"]["pq-hybrid"]["verdict"], "COMPATIBLE")
         self.assertEqual(rep["profiles"]["ed25519"]["verdict"], "COMPATIBLE")
+
+    def test_probe_openssh_10_6_with_crypto_policies_disabling_pq_hybrid(self) -> None:
+        sample_stderr = "\n".join([
+            "debug1: Remote protocol version 2.0, remote software version OpenSSH_10.6",
+            "debug1: kex: algorithm: mlkem768x25519-sha256",
+            "debug1: SSH2_MSG_EXT_INFO received",
+            "debug1: kex_input_ext_info: server-sig-algs=<ssh-ed25519,sk-ssh-ed25519@openssh.com,rsa-sha2-512,rsa-sha2-256>",
+        ])
+        probe = ssh_keymgr.parse_ssh_probe_output("ab@akamu.dev", sample_stderr)
+        local_supported = {"ssh-ed25519", "sk-ssh-ed25519@openssh.com", "ssh-mldsa44-ed25519", "ssh-rsa"}
+        rep = ssh_keymgr.evaluate_probe(probe, dict(ssh_keymgr.DEFAULT_POLICY), local_supported)
+
+        self.assertEqual(rep["profiles"]["pq-hybrid"]["verdict"], "SERVER_UNSUPPORTED")
+        self.assertTrue(
+            any("PubkeyAcceptedAlgorithms +ssh-mldsa44-ed25519" in r for r in rep["recommendations"]),
+            rep["recommendations"],
+        )
 
     def test_probe_evaluate_legacy_rsa_only_fails_ed25519_policy(self) -> None:
         sample_stderr = "\n".join([
