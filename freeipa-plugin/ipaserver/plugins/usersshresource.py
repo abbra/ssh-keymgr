@@ -337,9 +337,8 @@ def parse_and_inspect_pubkey(pubkey_str: str) -> dict[str, Any]:
 
     key_type = parsed.keytype()
     normalized = parsed.openssh()
-    # Extract wire-format blob from normalized OpenSSH line ("<type> <b64> [comment]")
-    parts = normalized.split()
-    raw_blob = base64.b64decode(parts[1])
+    # Extract wire-format blob directly (works even when authorized_keys options are present)
+    raw_blob = parsed._key
     digest = hashlib.sha256(raw_blob).digest()
     sha256_fp = "SHA256:" + base64.b64encode(digest).decode("ascii").rstrip("=")
 
@@ -559,21 +558,38 @@ def render_user_ssh_config(
             lines.append(f"    ProxyJump {proxy_jump}")
         lines.append("    IdentitiesOnly yes")
 
+        uses_pq_hybrid = profile == "pq-hybrid"
+        pkcs11_providers: list[str] = []
+
         for kref in key_refs:
             kentry = (key_entries or {}).get(kref) or {}
             kprof = _first_val(kentry, "ipasshkeyprofile", "ed25519")
+            kstorage = _first_val(kentry, "ipasshkeystorage", "file")
+            kprov = _first_val(kentry, "ipasshkeypkcs11provider")
+            if kprof == "pq-hybrid":
+                uses_pq_hybrid = True
+            if kstorage == "pkcs11" and kprov and kprov not in pkcs11_providers:
+                pkcs11_providers.append(kprov)
+
+            suffix = ".pub" if kstorage == "pkcs11" else ""
+            tag = "pkcs11" if kstorage == "pkcs11" else kprof
             if _first_val(kentry, "ipasshkeypendingpubkey"):
                 lines.append(f"    # Rotation in progress for reusable key '{kref}': pending first, active fallback")
-                lines.append(f"    IdentityFile {key_dir}/{kref}_{kprof}_pending")
-            lines.append(f"    IdentityFile {key_dir}/{kref}_{kprof}_active")
+                lines.append(f"    IdentityFile {key_dir}/{kref}_{tag}_pending{suffix}")
+            lines.append(f"    IdentityFile {key_dir}/{kref}_{tag}_active{suffix}")
             if _first_val(kentry, "ipasshkeycert"):
-                lines.append(f"    CertificateFile {key_dir}/{kref}_{kprof}_active-cert.pub")
+                lines.append(f"    CertificateFile {key_dir}/{kref}_{tag}_active-cert.pub")
 
         if pending_pub:
             lines.append("    # Rotation in progress: pending key tried first, active key as fallback")
             lines.append(f"    IdentityFile {key_dir}/{name}_{profile}_pending")
         if active_pub:
             lines.append(f"    IdentityFile {key_dir}/{name}_{profile}_active")
+
+        for prov in pkcs11_providers:
+            lines.append(f"    PKCS11Provider {prov}")
+        if uses_pq_hybrid:
+            lines.append("    PubkeyAcceptedAlgorithms +ssh-mldsa44-ed25519,ssh-mldsa44-ed25519-cert")
 
         for extra in extras:
             lines.append(f"    {extra}")
@@ -602,6 +618,54 @@ def _validate_pubkey_param(ugettext, value):
     except ValueError as exc:
         return str(exc)
     return None
+
+
+def _escape_auth_opt_value(value: str) -> str:
+    return value.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def format_resource_authorized_key(
+    pubkey: str,
+    resource_entry: dict[str, Any],
+    *,
+    key_name: str | None = None,
+) -> str:
+    """Apply resource-level or per-key authorized_keys options (forced command, restrict, etc.) to `pubkey`."""
+    forced_cmd = _first_val(resource_entry, "ipasshresourceforcedcommand")
+    raw_opts = list(resource_entry.get("ipasshresourcekeyoptions") or [])
+
+    per_key_opts: list[str] = []
+    global_opts: list[str] = []
+    for item in raw_opts:
+        if not item:
+            continue
+        # Per-key format: "<keyname>:<authorized_keys_options>" (only when prefix matches a valid key name
+        # and does not start with an option containing '=' before ':')
+        if ":" in item and "=" not in item.split(":", 1)[0]:
+            kprefix, krest = item.split(":", 1)
+            if RESOURCE_NAME_RE.match(kprefix):
+                if key_name and kprefix == key_name and krest.strip():
+                    per_key_opts.append(krest.strip())
+                continue
+        global_opts.append(item.strip())
+
+    opts: list[str] = []
+    if per_key_opts:
+        opts.extend(per_key_opts)
+    else:
+        if forced_cmd:
+            has_explicit_restrict = any(
+                "restrict" in o.lower() or "no-port-forwarding" in o.lower()
+                for o in global_opts
+            )
+            if not has_explicit_restrict:
+                opts.append("restrict")
+            opts.append(f'command="{_escape_auth_opt_value(forced_cmd)}"')
+        opts.extend(global_opts)
+
+    if not opts:
+        return pubkey.strip()
+    return f"{','.join(opts)} {pubkey.strip()}"
 
 
 def _is_truthy(value: Any) -> bool:
@@ -644,6 +708,8 @@ def _collect_user_ipa_managed_pubkeys(
         attrs_list=[
             "ipasshresourcedeploymethod",
             "ipasshresourcekeyref",
+            "ipasshresourceforcedcommand",
+            "ipasshresourcekeyoptions",
             "ipasshresourceactivepubkey",
             "ipasshresourcependingpubkey",
         ],
@@ -662,7 +728,6 @@ def _collect_user_ipa_managed_pubkeys(
         scope=ldap.SCOPE_ONELEVEL,
     )
     key_map = {str(_first_val(k, "cn", "")): k for k in key_entries}
-    ipa_referenced_keys: set[str] = set()
 
     for res in res_entries:
         if exclude_dn is not None and res.get("dn") == exclude_dn:
@@ -672,14 +737,20 @@ def _collect_user_ipa_managed_pubkeys(
         for attr in ("ipasshresourceactivepubkey", "ipasshresourcependingpubkey"):
             pub = _first_val(res, attr)
             if pub:
-                needed.add(pub)
+                needed.add(format_resource_authorized_key(pub, res))
         for kref in (res.get("ipasshresourcekeyref") or []):
-            ipa_referenced_keys.add(kref)
+            kentry = key_map.get(kref)
+            if not kentry:
+                continue
+            for attr in ("ipasshkeyactivepubkey", "ipasshkeypendingpubkey"):
+                pub = _first_val(kentry, attr)
+                if pub:
+                    needed.add(format_resource_authorized_key(pub, res, key_name=kref))
 
     for kname, kentry in key_map.items():
         if exclude_dn is not None and kentry.get("dn") == exclude_dn:
             continue
-        if _is_truthy(_first_val(kentry, "ipasshkeysyncipa", False)) or kname in ipa_referenced_keys:
+        if _is_truthy(_first_val(kentry, "ipasshkeysyncipa", False)):
             for attr in ("ipasshkeyactivepubkey", "ipasshkeypendingpubkey"):
                 pub = _first_val(kentry, attr)
                 if pub:
@@ -796,6 +867,8 @@ class usersshresource(LDAPObject):
         "ipasshresourceowner",
         "ipasshresourcepreset",
         "ipasshresourcekeyref",
+        "ipasshresourceforcedcommand",
+        "ipasshresourcekeyoptions",
         "ipasshresourcehost",
         "ipasshresourceuser",
         "ipasshresourceport",
@@ -819,6 +892,8 @@ class usersshresource(LDAPObject):
                 "ipasshresourceowner",
                 "ipasshresourcepreset",
                 "ipasshresourcekeyref",
+                "ipasshresourceforcedcommand",
+                "ipasshresourcekeyoptions",
                 "ipasshresourcehost",
                 "ipasshresourceuser",
                 "ipasshresourceport",
@@ -843,6 +918,8 @@ class usersshresource(LDAPObject):
                 "ipasshresourceowner",
                 "ipasshresourcepreset",
                 "ipasshresourcekeyref",
+                "ipasshresourceforcedcommand",
+                "ipasshresourcekeyoptions",
                 "ipasshresourcehost",
                 "ipasshresourceuser",
                 "ipasshresourceport",
@@ -887,6 +964,18 @@ class usersshresource(LDAPObject):
             _validate_resource_name,
             cli_name="key",
             label=_("Reusable SSH key references"),
+        ),
+        Str(
+            "ipasshresourceforcedcommand?",
+            _validate_single_line,
+            cli_name="forcedcommand",
+            label=_("Forced command restriction"),
+        ),
+        Str(
+            "ipasshresourcekeyoptions*",
+            _validate_single_line,
+            cli_name="keyoption",
+            label=_("Authorized keys options (global or '<key>:<opts>')"),
         ),
         Str(
             "ipasshresourcehost?",
@@ -1048,7 +1137,7 @@ class usersshresource_add(LDAPCreate):
             pubs_to_add: list[str] = []
             active_pub = _first_val(entry_attrs, "ipasshresourceactivepubkey")
             if active_pub:
-                pubs_to_add.append(active_pub)
+                pubs_to_add.append(format_resource_authorized_key(active_pub, entry_attrs))
             for kref in (entry_attrs.get("ipasshresourcekeyref") or []):
                 kdn = self.api.Object.usersshkey.get_dn(keys[0], kref)
                 try:
@@ -1056,7 +1145,9 @@ class usersshresource_add(LDAPCreate):
                     for attr in ("ipasshkeyactivepubkey", "ipasshkeypendingpubkey"):
                         p = _first_val(kentry, attr)
                         if p:
-                            pubs_to_add.append(p)
+                            pubs_to_add.append(
+                                format_resource_authorized_key(p, entry_attrs, key_name=kref)
+                            )
                 except Exception:
                     pass
             _sync_user_ipasshpubkey(ldap, parent_dn, add_keys=pubs_to_add)
@@ -1095,6 +1186,25 @@ class usersshresource_mod(LDAPUpdate):
         except ValueError as exc:
             raise errors.ValidationError(name="profile", error=str(exc)) from exc
 
+        if "ipasshresourcekeyref" in entry_attrs:
+            key_refs = entry_attrs.get("ipasshresourcekeyref") or []
+            if isinstance(key_refs, str):
+                key_refs = [key_refs]
+            for kref in key_refs:
+                kdn = self.api.Object.usersshkey.get_dn(keys[0], kref)
+                try:
+                    kentry = ldap.get_entry(kdn, ["ipasshkeyprofile"])
+                except Exception as exc:
+                    raise errors.ValidationError(
+                        name="key",
+                        error=_("Referenced reusable key '%(key)s' does not exist for this user.") % {"key": kref},
+                    ) from exc
+                kprof = _first_val(kentry, "ipasshkeyprofile", "ed25519")
+                try:
+                    validate_profile_for_preset(kprof, preset)
+                except ValueError as exc:
+                    raise errors.ValidationError(name="key", error=f"Key '{kref}': {exc}") from exc
+
         active_pub = _first_val(entry_attrs, "ipasshresourceactivepubkey")
         if active_pub:
             try:
@@ -1121,7 +1231,7 @@ class usersshresource_mod(LDAPUpdate):
             pubs_to_add: list[str] = []
             active_pub = _first_val(entry_attrs, "ipasshresourceactivepubkey")
             if active_pub:
-                pubs_to_add.append(active_pub)
+                pubs_to_add.append(format_resource_authorized_key(active_pub, entry_attrs))
             for kref in (entry_attrs.get("ipasshresourcekeyref") or []):
                 kdn = self.api.Object.usersshkey.get_dn(keys[0], kref)
                 try:
@@ -1129,7 +1239,9 @@ class usersshresource_mod(LDAPUpdate):
                     for attr in ("ipasshkeyactivepubkey", "ipasshkeypendingpubkey"):
                         p = _first_val(kentry, attr)
                         if p:
-                            pubs_to_add.append(p)
+                            pubs_to_add.append(
+                                format_resource_authorized_key(p, entry_attrs, key_name=kref)
+                            )
                 except Exception:
                     pass
             _sync_user_ipasshpubkey(ldap, parent_dn, add_keys=pubs_to_add)
@@ -1146,14 +1258,21 @@ class usersshresource_del(LDAPDelete):
         try:
             existing = ldap.get_entry(
                 dn,
-                ["ipasshresourcedeploymethod", "ipasshresourceactivepubkey", "ipasshresourcependingpubkey"],
+                [
+                    "ipasshresourcedeploymethod",
+                    "ipasshresourceforcedcommand",
+                    "ipasshresourcekeyoptions",
+                    "ipasshresourceactivepubkey",
+                    "ipasshresourcependingpubkey",
+                ],
             )
         except Exception:
             return dn
         if _first_val(existing, "ipasshresourcedeploymethod") == "ipa":
             parent_dn = self.api.Object.user.get_dn(keys[0])
             to_remove = [
-                p for p in (
+                format_resource_authorized_key(p, existing)
+                for p in (
                     _first_val(existing, "ipasshresourceactivepubkey"),
                     _first_val(existing, "ipasshresourcependingpubkey"),
                 )
@@ -1173,7 +1292,7 @@ class usersshresource_show(LDAPRetrieve):
             pubs_to_add: list[str] = []
             active_pub = _first_val(entry_attrs, "ipasshresourceactivepubkey")
             if active_pub:
-                pubs_to_add.append(active_pub)
+                pubs_to_add.append(format_resource_authorized_key(active_pub, entry_attrs))
             for kref in (entry_attrs.get("ipasshresourcekeyref") or []):
                 kdn = self.api.Object.usersshkey.get_dn(keys[0], kref)
                 try:
@@ -1181,7 +1300,9 @@ class usersshresource_show(LDAPRetrieve):
                     for attr in ("ipasshkeyactivepubkey", "ipasshkeypendingpubkey"):
                         p = _first_val(kentry, attr)
                         if p:
-                            pubs_to_add.append(p)
+                            pubs_to_add.append(
+                                format_resource_authorized_key(p, entry_attrs, key_name=kref)
+                            )
                 except Exception:
                     pass
             _sync_user_ipasshpubkey(ldap, parent_dn, add_keys=pubs_to_add)
@@ -1258,7 +1379,11 @@ class usersshresource_rotate(LDAPQuery):
 
         if _first_val(entry, "ipasshresourcedeploymethod") == "ipa":
             parent_dn = self.api.Object.user.get_dn(keys[0])
-            _sync_user_ipasshpubkey(ldap, parent_dn, add_keys=[info["normalized"]])
+            _sync_user_ipasshpubkey(
+                ldap,
+                parent_dn,
+                add_keys=[format_resource_authorized_key(info["normalized"], entry)],
+            )
 
         _annotate_entry(entry)
         return {"result": entry, "value": keys[-1]}
@@ -1309,8 +1434,8 @@ class usersshresource_finalize(LDAPQuery):
             _sync_user_ipasshpubkey(
                 ldap,
                 parent_dn,
-                add_keys=[pending_pub],
-                remove_keys=[old_pub] if old_pub else [],
+                add_keys=[format_resource_authorized_key(pending_pub, entry)],
+                remove_keys=[format_resource_authorized_key(old_pub, entry)] if old_pub else [],
             )
 
         _annotate_entry(entry)
@@ -1341,7 +1466,11 @@ class usersshresource_rollback(LDAPQuery):
 
         if _first_val(entry, "ipasshresourcedeploymethod") == "ipa":
             parent_dn = self.api.Object.user.get_dn(keys[0])
-            _sync_user_ipasshpubkey(ldap, parent_dn, remove_keys=[pending_pub])
+            _sync_user_ipasshpubkey(
+                ldap,
+                parent_dn,
+                remove_keys=[format_resource_authorized_key(pending_pub, entry)],
+            )
 
         _annotate_entry(entry)
         return {"result": entry, "value": keys[-1]}
@@ -1501,6 +1630,9 @@ class usersshkey(LDAPObject):
         "ipasshkeyowner",
         "ipasshkeyprofile",
         "ipasshkeysyncipa",
+        "ipasshkeystorage",
+        "ipasshkeypkcs11provider",
+        "ipasshkeypkcs11uri",
         "ipasshkeyactivepubkey",
         "ipasshkeyactivekeycreated",
         "ipasshkeypendingpubkey",
@@ -1520,6 +1652,9 @@ class usersshkey(LDAPObject):
                 "ipasshkeyowner",
                 "ipasshkeyprofile",
                 "ipasshkeysyncipa",
+                "ipasshkeystorage",
+                "ipasshkeypkcs11provider",
+                "ipasshkeypkcs11uri",
                 "ipasshkeyactivepubkey",
                 "ipasshkeyactivekeycreated",
                 "ipasshkeypendingpubkey",
@@ -1540,6 +1675,9 @@ class usersshkey(LDAPObject):
                 "ipasshkeyowner",
                 "ipasshkeyprofile",
                 "ipasshkeysyncipa",
+                "ipasshkeystorage",
+                "ipasshkeypkcs11provider",
+                "ipasshkeypkcs11uri",
                 "ipasshkeyactivepubkey",
                 "ipasshkeyactivekeycreated",
                 "ipasshkeypendingpubkey",
@@ -1584,6 +1722,26 @@ class usersshkey(LDAPObject):
             default=False,
             autofill=True,
         ),
+        StrEnum(
+            "ipasshkeystorage?",
+            cli_name="storage",
+            label=_("Key backing storage"),
+            values=("file", "pkcs11"),
+            default="file",
+            autofill=True,
+        ),
+        Str(
+            "ipasshkeypkcs11provider?",
+            _validate_single_line,
+            cli_name="pkcs11provider",
+            label=_("PKCS#11 provider library path"),
+        ),
+        Str(
+            "ipasshkeypkcs11uri?",
+            _validate_single_line,
+            cli_name="pkcs11uri",
+            label=_("PKCS#11 token URI"),
+        ),
         Str(
             "ipasshkeyactivepubkey",
             _validate_pubkey_param,
@@ -1623,6 +1781,12 @@ class usersshkey_add(LDAPCreate):
     def pre_callback(self, ldap, dn, entry_attrs, attrs_list, *keys, **options):
         parent_dn = self.api.Object.user.get_dn(keys[0])
         entry_attrs["ipasshkeyowner"] = parent_dn
+        storage = _first_val(entry_attrs, "ipasshkeystorage", "file")
+        if storage == "pkcs11" and not _first_val(entry_attrs, "ipasshkeypkcs11provider"):
+            raise errors.ValidationError(
+                name="pkcs11provider",
+                error=_("PKCS#11 provider library path is required when storage is 'pkcs11'."),
+            )
         profile = _first_val(entry_attrs, "ipasshkeyprofile", "ed25519")
         active_pub = _first_val(entry_attrs, "ipasshkeyactivepubkey")
         try:
@@ -1686,6 +1850,28 @@ class usersshkey_del(LDAPDelete):
     msg_summary = _('Deleted reusable user SSH key "%(value)s"')
 
     def pre_callback(self, ldap, dn, *keys, **options):
+        parent_dn = self.api.Object.user.get_dn(keys[0])
+        # Prevent deleting a reusable key while resources still reference it
+        res_entries, _t = ldap.find_entries(
+            filter="(objectclass=ipaUserSshResource)",
+            attrs_list=["cn", "ipasshresourcekeyref"],
+            base_dn=parent_dn,
+            scope=ldap.SCOPE_ONELEVEL,
+        )
+        referencing = [
+            str(_first_val(r, "cn", ""))
+            for r in res_entries
+            if keys[-1] in (r.get("ipasshresourcekeyref") or [])
+        ]
+        if referencing:
+            raise errors.ValidationError(
+                name="cn",
+                error=_(
+                    "Reusable key '%(key)s' is still referenced by resource(s): %(res)s. "
+                    "Remove the key reference from those resources first."
+                ) % {"key": keys[-1], "res": ", ".join(sorted(referencing))},
+            )
+
         try:
             existing = ldap.get_entry(
                 dn,
@@ -1693,7 +1879,6 @@ class usersshkey_del(LDAPDelete):
             )
         except Exception:
             return dn
-        parent_dn = self.api.Object.user.get_dn(keys[0])
         if _key_is_ipa_synced(ldap, parent_dn, keys[-1], existing):
             to_remove = [
                 p for p in (
