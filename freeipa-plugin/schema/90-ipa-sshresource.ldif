@@ -1,0 +1,268 @@
+# 90-ipa-sshresource.ldif
+#
+# Custom 389 Directory Server schema for per-user SSH resource management
+# in FreeIPA. Stores ONLY resource metadata and SSH *public* keys (never
+# private keys).
+#
+# IMPORTANT: Replace the placeholder Private Enterprise Number (99999) in the
+# OIDs below with your organization's IANA PEN before production deployment.
+#
+dn: cn=schema
+#
+# Attributes
+#
+attributeTypes: ( 1.3.6.1.4.1.99999.100.1.1
+  NAME 'ipaSshResourceOwner'
+  DESC 'DN of the IPA user who owns this SSH resource entry'
+  EQUALITY distinguishedNameMatch
+  SYNTAX 1.3.6.1.4.1.1466.115.121.1.12
+  SINGLE-VALUE
+  X-ORIGIN 'IPA user SSH resource plugin' )
+attributeTypes: ( 1.3.6.1.4.1.99999.100.1.2
+  NAME 'ipaSshResourceHost'
+  DESC 'Remote hostname or IP address of the SSH resource'
+  EQUALITY caseIgnoreIA5Match
+  SUBSTR caseIgnoreIA5SubstringsMatch
+  SYNTAX 1.3.6.1.4.1.1466.115.121.1.26
+  SINGLE-VALUE
+  X-ORIGIN 'IPA user SSH resource plugin' )
+attributeTypes: ( 1.3.6.1.4.1.99999.100.1.3
+  NAME 'ipaSshResourceUser'
+  DESC 'Remote SSH username for the resource'
+  EQUALITY caseExactIA5Match
+  SYNTAX 1.3.6.1.4.1.1466.115.121.1.26
+  SINGLE-VALUE
+  X-ORIGIN 'IPA user SSH resource plugin' )
+attributeTypes: ( 1.3.6.1.4.1.99999.100.1.4
+  NAME 'ipaSshResourcePort'
+  DESC 'Remote SSH TCP port for the resource'
+  EQUALITY integerMatch
+  SYNTAX 1.3.6.1.4.1.1466.115.121.1.27
+  SINGLE-VALUE
+  X-ORIGIN 'IPA user SSH resource plugin' )
+attributeTypes: ( 1.3.6.1.4.1.99999.100.1.5
+  NAME 'ipaSshResourceProxyJump'
+  DESC 'Optional OpenSSH ProxyJump bastion specification'
+  EQUALITY caseExactIA5Match
+  SYNTAX 1.3.6.1.4.1.1466.115.121.1.26
+  SINGLE-VALUE
+  X-ORIGIN 'IPA user SSH resource plugin' )
+attributeTypes: ( 1.3.6.1.4.1.99999.100.1.6
+  NAME 'ipaSshResourceProfile'
+  DESC 'Target cryptographic key strength profile (ed25519, ed25519-sk, pq-hybrid, rsa-legacy)'
+  EQUALITY caseIgnoreIA5Match
+  SYNTAX 1.3.6.1.4.1.1466.115.121.1.26
+  SINGLE-VALUE
+  X-ORIGIN 'IPA user SSH resource plugin' )
+attributeTypes: ( 1.3.6.1.4.1.99999.100.1.7
+  NAME 'ipaSshResourceDeployMethod'
+  DESC 'Public key deployment method (ipa for SSSD ipasshpubkey sync, ssh, or manual)'
+  EQUALITY caseIgnoreIA5Match
+  SYNTAX 1.3.6.1.4.1.1466.115.121.1.26
+  SINGLE-VALUE
+  X-ORIGIN 'IPA user SSH resource plugin' )
+attributeTypes: ( 1.3.6.1.4.1.99999.100.1.8
+  NAME 'ipaSshResourceActivePubKey'
+  DESC 'Currently active OpenSSH public key for the resource'
+  EQUALITY caseExactMatch
+  SYNTAX 1.3.6.1.4.1.1466.115.121.1.15
+  SINGLE-VALUE
+  X-ORIGIN 'IPA user SSH resource plugin' )
+attributeTypes: ( 1.3.6.1.4.1.99999.100.1.9
+  NAME 'ipaSshResourceActiveKeyCreated'
+  DESC 'UTC timestamp when the active public key was registered'
+  EQUALITY generalizedTimeMatch
+  ORDERING generalizedTimeOrderingMatch
+  SYNTAX 1.3.6.1.4.1.1466.115.121.1.24
+  SINGLE-VALUE
+  X-ORIGIN 'IPA user SSH resource plugin' )
+attributeTypes: ( 1.3.6.1.4.1.99999.100.1.10
+  NAME 'ipaSshResourcePendingPubKey'
+  DESC 'Pending OpenSSH public key during zero-downtime dual-key rotation'
+  EQUALITY caseExactMatch
+  SYNTAX 1.3.6.1.4.1.1466.115.121.1.15
+  SINGLE-VALUE
+  X-ORIGIN 'IPA user SSH resource plugin' )
+attributeTypes: ( 1.3.6.1.4.1.99999.100.1.11
+  NAME 'ipaSshResourcePendingKeyCreated'
+  DESC 'UTC timestamp when the pending public key was registered'
+  EQUALITY generalizedTimeMatch
+  ORDERING generalizedTimeOrderingMatch
+  SYNTAX 1.3.6.1.4.1.1466.115.121.1.24
+  SINGLE-VALUE
+  X-ORIGIN 'IPA user SSH resource plugin' )
+attributeTypes: ( 1.3.6.1.4.1.99999.100.1.12
+  NAME 'ipaSshResourceRetiredKeyFp'
+  DESC 'Audit record of retired key fingerprints (SHA256:... @ ISO-timestamp)'
+  EQUALITY caseExactIA5Match
+  SYNTAX 1.3.6.1.4.1.1466.115.121.1.26
+  X-ORIGIN 'IPA user SSH resource plugin' )
+attributeTypes: ( 1.3.6.1.4.1.99999.100.1.13
+  NAME 'ipaSshResourceExtraConfig'
+  DESC 'Additional OpenSSH client config directives for this resource'
+  EQUALITY caseExactIA5Match
+  SYNTAX 1.3.6.1.4.1.1466.115.121.1.26
+  X-ORIGIN 'IPA user SSH resource plugin' )
+attributeTypes: ( 1.3.6.1.4.1.99999.100.1.14
+  NAME 'ipaSshResourcePreset'
+  DESC 'Optional predefined resource preset (e.g., codeberg, github, gitlab, bitbucket, sourcehut, forgejo)'
+  EQUALITY caseIgnoreIA5Match
+  SYNTAX 1.3.6.1.4.1.1466.115.121.1.26
+  SINGLE-VALUE
+  X-ORIGIN 'IPA user SSH resource plugin' )
+attributeTypes: ( 1.3.6.1.4.1.99999.100.1.15
+  NAME 'ipaSshResourceKeyRef'
+  DESC 'Reference to one or more reusable ipaUserSshKey names under the same IPA user'
+  EQUALITY caseIgnoreIA5Match
+  SYNTAX 1.3.6.1.4.1.1466.115.121.1.26
+  X-ORIGIN 'IPA user SSH resource plugin' )
+attributeTypes: ( 1.3.6.1.4.1.99999.100.1.20
+  NAME 'ipaSshKeyOwner'
+  DESC 'DN of the IPA user who owns this reusable SSH key entry'
+  EQUALITY distinguishedNameMatch
+  SYNTAX 1.3.6.1.4.1.1466.115.121.1.12
+  SINGLE-VALUE
+  X-ORIGIN 'IPA user SSH resource plugin' )
+attributeTypes: ( 1.3.6.1.4.1.99999.100.1.21
+  NAME 'ipaSshKeyProfile'
+  DESC 'Target cryptographic key strength profile for a reusable SSH key'
+  EQUALITY caseIgnoreIA5Match
+  SYNTAX 1.3.6.1.4.1.1466.115.121.1.26
+  SINGLE-VALUE
+  X-ORIGIN 'IPA user SSH resource plugin' )
+attributeTypes: ( 1.3.6.1.4.1.99999.100.1.22
+  NAME 'ipaSshKeyActivePubKey'
+  DESC 'Currently active OpenSSH public key of a reusable SSH key'
+  EQUALITY caseExactMatch
+  SYNTAX 1.3.6.1.4.1.1466.115.121.1.15
+  SINGLE-VALUE
+  X-ORIGIN 'IPA user SSH resource plugin' )
+attributeTypes: ( 1.3.6.1.4.1.99999.100.1.23
+  NAME 'ipaSshKeyActiveKeyCreated'
+  DESC 'UTC timestamp when the reusable key active public key was registered'
+  EQUALITY generalizedTimeMatch
+  ORDERING generalizedTimeOrderingMatch
+  SYNTAX 1.3.6.1.4.1.1466.115.121.1.24
+  SINGLE-VALUE
+  X-ORIGIN 'IPA user SSH resource plugin' )
+attributeTypes: ( 1.3.6.1.4.1.99999.100.1.24
+  NAME 'ipaSshKeyPendingPubKey'
+  DESC 'Pending OpenSSH public key during zero-downtime dual-key rotation'
+  EQUALITY caseExactMatch
+  SYNTAX 1.3.6.1.4.1.1466.115.121.1.15
+  SINGLE-VALUE
+  X-ORIGIN 'IPA user SSH resource plugin' )
+attributeTypes: ( 1.3.6.1.4.1.99999.100.1.25
+  NAME 'ipaSshKeyPendingKeyCreated'
+  DESC 'UTC timestamp when the reusable key pending public key was registered'
+  EQUALITY generalizedTimeMatch
+  ORDERING generalizedTimeOrderingMatch
+  SYNTAX 1.3.6.1.4.1.1466.115.121.1.24
+  SINGLE-VALUE
+  X-ORIGIN 'IPA user SSH resource plugin' )
+attributeTypes: ( 1.3.6.1.4.1.99999.100.1.26
+  NAME 'ipaSshKeyRetiredKeyFp'
+  DESC 'Audit record of retired key fingerprints (SHA256:... @ ISO-timestamp)'
+  EQUALITY caseExactIA5Match
+  SYNTAX 1.3.6.1.4.1.1466.115.121.1.26
+  X-ORIGIN 'IPA user SSH resource plugin' )
+attributeTypes: ( 1.3.6.1.4.1.99999.100.1.27
+  NAME 'ipaSshKeyCert'
+  DESC 'Signed OpenSSH user certificate (-cert.pub) for this reusable SSH key'
+  EQUALITY caseExactMatch
+  SYNTAX 1.3.6.1.4.1.1466.115.121.1.15
+  SINGLE-VALUE
+  X-ORIGIN 'IPA user SSH resource plugin' )
+attributeTypes: ( 1.3.6.1.4.1.99999.100.1.28
+  NAME 'ipaSshKeyCertCA'
+  DESC 'Name of the ipaSshCA entry that signed ipaSshKeyCert'
+  EQUALITY caseIgnoreIA5Match
+  SYNTAX 1.3.6.1.4.1.1466.115.121.1.26
+  SINGLE-VALUE
+  X-ORIGIN 'IPA user SSH resource plugin' )
+attributeTypes: ( 1.3.6.1.4.1.99999.100.1.29
+  NAME 'ipaSshKeyCertValidBefore'
+  DESC 'UTC expiration timestamp of ipaSshKeyCert'
+  EQUALITY generalizedTimeMatch
+  ORDERING generalizedTimeOrderingMatch
+  SYNTAX 1.3.6.1.4.1.1466.115.121.1.24
+  SINGLE-VALUE
+  X-ORIGIN 'IPA user SSH resource plugin' )
+attributeTypes: ( 1.3.6.1.4.1.99999.100.1.30
+  NAME 'ipaSshCAType'
+  DESC 'SSH CA type: user or host'
+  EQUALITY caseIgnoreIA5Match
+  SYNTAX 1.3.6.1.4.1.1466.115.121.1.26
+  SINGLE-VALUE
+  X-ORIGIN 'IPA user SSH resource plugin' )
+attributeTypes: ( 1.3.6.1.4.1.99999.100.1.31
+  NAME 'ipaSshCAProfile'
+  DESC 'Key strength profile of the SSH CA (ed25519, pq-hybrid, rsa-legacy)'
+  EQUALITY caseIgnoreIA5Match
+  SYNTAX 1.3.6.1.4.1.1466.115.121.1.26
+  SINGLE-VALUE
+  X-ORIGIN 'IPA user SSH resource plugin' )
+attributeTypes: ( 1.3.6.1.4.1.99999.100.1.32
+  NAME 'ipaSshCAActivePubKey'
+  DESC 'Currently active public key of the trusted SSH CA'
+  EQUALITY caseExactMatch
+  SYNTAX 1.3.6.1.4.1.1466.115.121.1.15
+  SINGLE-VALUE
+  X-ORIGIN 'IPA user SSH resource plugin' )
+attributeTypes: ( 1.3.6.1.4.1.99999.100.1.33
+  NAME 'ipaSshCAPendingPubKey'
+  DESC 'Pending public key of the SSH CA during zero-downtime dual-CA rotation'
+  EQUALITY caseExactMatch
+  SYNTAX 1.3.6.1.4.1.1466.115.121.1.15
+  SINGLE-VALUE
+  X-ORIGIN 'IPA user SSH resource plugin' )
+attributeTypes: ( 1.3.6.1.4.1.99999.100.1.34
+  NAME 'ipaSshCARetiredKeyFp'
+  DESC 'Audit record of retired SSH CA key fingerprints'
+  EQUALITY caseExactIA5Match
+  SYNTAX 1.3.6.1.4.1.1466.115.121.1.26
+  X-ORIGIN 'IPA user SSH resource plugin' )
+attributeTypes: ( 1.3.6.1.4.1.99999.100.1.35
+  NAME 'ipaSshKeySyncIpa'
+  DESC 'Whether to sync this reusable key public key(s) into the owning user ipasshpubkey for SSSD'
+  EQUALITY booleanMatch
+  SYNTAX 1.3.6.1.4.1.1466.115.121.1.7
+  SINGLE-VALUE
+  X-ORIGIN 'IPA user SSH resource plugin' )
+#
+# ObjectClasses
+#
+objectClasses: ( 1.3.6.1.4.1.99999.100.2.1
+  NAME 'ipaUserSshResource'
+  DESC 'Per-user SSH resource and public key lifecycle entry'
+  SUP top
+  STRUCTURAL
+  MUST ( cn $ ipaSshResourceOwner $ ipaSshResourceHost )
+  MAY ( description $ ipaSshResourcePreset $ ipaSshResourceKeyRef $
+        ipaSshResourceUser $ ipaSshResourcePort $ ipaSshResourceProxyJump $
+        ipaSshResourceProfile $ ipaSshResourceDeployMethod $
+        ipaSshResourceActivePubKey $ ipaSshResourceActiveKeyCreated $
+        ipaSshResourcePendingPubKey $ ipaSshResourcePendingKeyCreated $
+        ipaSshResourceRetiredKeyFp $ ipaSshResourceExtraConfig )
+  X-ORIGIN 'IPA user SSH resource plugin' )
+objectClasses: ( 1.3.6.1.4.1.99999.100.2.2
+  NAME 'ipaUserSshKey'
+  DESC 'Per-user reusable SSH public key and rotation lifecycle entry'
+  SUP top
+  STRUCTURAL
+  MUST ( cn $ ipaSshKeyOwner )
+  MAY ( description $ ipaSshKeyProfile $ ipaSshKeySyncIpa $
+        ipaSshKeyActivePubKey $ ipaSshKeyActiveKeyCreated $
+        ipaSshKeyPendingPubKey $ ipaSshKeyPendingKeyCreated $
+        ipaSshKeyRetiredKeyFp $ ipaSshKeyCert $ ipaSshKeyCertCA $
+        ipaSshKeyCertValidBefore )
+  X-ORIGIN 'IPA user SSH resource plugin' )
+objectClasses: ( 1.3.6.1.4.1.99999.100.2.3
+  NAME 'ipaSshCA'
+  DESC 'Trusted SSH Certificate Authority public key and rotation lifecycle entry'
+  SUP top
+  STRUCTURAL
+  MUST ( cn $ ipaSshCAType $ ipaSshCAActivePubKey )
+  MAY ( description $ ipaSshCAProfile $ ipaSshCAPendingPubKey $
+        ipaSshCARetiredKeyFp )
+  X-ORIGIN 'IPA user SSH resource plugin' )
