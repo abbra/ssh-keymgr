@@ -913,11 +913,16 @@ class TestSSHKeyMgr(unittest.TestCase):
         self.assertEqual(aud.returncode, 1)
         self.assertIn("without 'restrict' or 'no-port-forwarding'", aud.stdout)
 
-    def test_remote_remove_script_keeps_file_on_grep_error(self) -> None:
+    def test_remote_remove_script(self) -> None:
         home = Path(self.tmpdir.name) / "home"
         (home / ".ssh").mkdir(parents=True)
         auth = home / ".ssh" / "authorized_keys"
-        auth.write_text("keep-1\nold-key\nkeep-2\n", encoding="utf-8")
+        keep = ["ssh-ed25519 AAAAkeep1 a", "restrict ssh-ed25519 AAAAkeep2 b"]
+        old = [
+            "ssh-ed25519 AAAAold c",
+            'restrict,from="10.0.0.0/8",command="x y" ssh-ed25519 AAAAold d',
+        ]
+        auth.write_text("\n".join([keep[0], *old, keep[1]]) + "\n", encoding="utf-8")
         env = dict(os.environ, HOME=str(home))
 
         def run(line: str) -> subprocess.CompletedProcess:
@@ -927,16 +932,20 @@ class TestSSHKeyMgr(unittest.TestCase):
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
             )
 
-        self.assertEqual(run("old-key").returncode, 0)
-        self.assertEqual(auth.read_text(encoding="utf-8"), "keep-1\nkeep-2\n")
+        # Removes the key whatever options it was deployed with, keeps the others.
+        self.assertEqual(run("ssh-ed25519 AAAAold").returncode, 0)
+        self.assertEqual(auth.read_text(encoding="utf-8"), "\n".join(keep) + "\n")
         self.assertEqual(stat.S_IMODE(auth.stat().st_mode), 0o600)
 
-        if os.geteuid() != 0:  # root ignores file modes, so grep would not fail
+        if os.geteuid() != 0:  # root ignores file modes, so awk would not fail
             auth.chmod(0)
-            self.assertNotEqual(run("keep-1").returncode, 0)
+            self.assertNotEqual(run("ssh-ed25519 AAAAkeep1").returncode, 0)
             auth.chmod(0o600)
-            self.assertEqual(auth.read_text(encoding="utf-8"), "keep-1\nkeep-2\n")
+            self.assertEqual(auth.read_text(encoding="utf-8"), "\n".join(keep) + "\n")
             self.assertEqual(sorted(p.name for p in (home / ".ssh").iterdir()), ["authorized_keys"])
+
+        auth.unlink()  # host never received the key: nothing to remove
+        self.assertEqual(run("ssh-ed25519 AAAAold").returncode, 0)
 
     def test_verify_ignores_user_ssh_config(self) -> None:
         self.assertEqual(self.run_cli("add", "vsrv", "--hostname", "v.example", "--no-passphrase",
@@ -953,6 +962,18 @@ class TestSSHKeyMgr(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(seen[0][:3], ["ssh", "-F", "/dev/null"])
         self.assertIn("ProxyCommand nc -X 5 p 1080 %h %p", seen[0])
+
+    def test_rollback_remove_remote_skips_identical_pending_key(self) -> None:
+        self.assertEqual(self.run_cli("add", "rsrv", "--hostname", "r.example", "--no-passphrase").returncode, 0)
+        inv_path = self.base_dir / "inventory.json"
+        inv = json.loads(inv_path.read_text(encoding="utf-8"))
+        kobj = inv["keys"]["rsrv"]
+        kobj["pending_key"] = dict(kobj["active_key"])
+        inv_path.write_text(json.dumps(inv), encoding="utf-8")
+        with mock.patch.object(ssh_keymgr, "run_cmd") as run_cmd:
+            rc = ssh_keymgr.main(["--base-dir", str(self.base_dir), "rollback", "rsrv", "--remove-remote"])
+        self.assertEqual(rc, 0)
+        run_cmd.assert_not_called()
 
     def test_paths_with_spaces_are_quoted_in_ssh_config(self) -> None:
         base = Path(self.tmpdir.name) / "key mgr"
