@@ -78,13 +78,3 @@ jobs:
           "$HOME/pkg-venv/bin/ssh-keymgr" profiles >/dev/null
           "$HOME/pkg-venv/bin/ssh-keymgr" presets >/dev/null
           "$HOME/pkg-venv/bin/ssh-keymgr" completion bash | bash -n
-          "$HOME/pkg-venv/bin/python" - <<'PY'
-          import os
-          import ssh_keymgr
-
-          plugin_dir = ssh_keymgr.get_freeipa_plugin_dir()
-          assert plugin_dir.is_dir(), plugin_dir
-          assert (plugin_dir / "schema" / "90-ipa-sshresource.ldif").is_file()
-          assert (plugin_dir / "ipaserver" / "plugins" / "usersshresource.py").is_file()
-          print("installed freeipa-plugin dir:", plugin_dir)
-          PY

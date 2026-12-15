@@ -291,11 +291,7 @@ The `freeipa-plugin/` directory provides a FreeIPA server + client plugin (`user
 - **Automatic SSSD `ipaSshPubKey` sync**: Resources with `--deploymethod=ipa` (and keys with `--syncipa=true`) sync active + pending public keys (including `restrict,command="..."` options) to `ipaSshPubKey` so SSSD delivers them to enrolled hosts, while external forge keys (`manual`) remain isolated.
 - **Smartcards & SSH CAs**: Client plugin extracts PKCS#11 keys (`pkcs11:<index|label>`), and `sshca-*` manages trusted SSH CA public keys with dual-CA rollover.
 
-When installed via `pip`, locate the bundled plugin tree with:
-
-```bash
-python3 -c "import ssh_keymgr; print(ssh_keymgr.get_freeipa_plugin_dir())"
-```
+The plugin is not part of the `ssh-keymgr` wheel; install it from a source checkout or the sdist (it is installed on IPA servers/clients, not alongside the CLI).
 
 Full server/client installation and CLI guide: [freeipa-plugin/README.md](freeipa-plugin/README.md).
 
