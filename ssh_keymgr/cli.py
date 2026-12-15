@@ -13,7 +13,7 @@ Design goals:
     3. verify   -> test authentication strictly with the new key
     4. finalize -> drop old key from SSH config (and optionally remote host),
                    archive old key safely (or rollback at any time before finalize)
-- Standard library only (Python 3.10+).
+- Standard library only (Python 3.6+).
 """
 
 import argparse
