@@ -811,6 +811,30 @@ class TestFreeIPAUserSSHResource(unittest.TestCase):
         self.assertEqual(needed, set())
         self.assertTrue(srv_plugin._collect_user_ipa_managed_pubkeys(ldap, alice))
 
+    def test_show_does_not_sync_foreign_owned_key(self) -> None:
+        pub, _ = _gen_pubkey(self.tmp, "foreign", "ed25519")
+        alice = "uid=alice,cn=users,cn=accounts,dc=example,dc=com"
+        bob = "uid=bob,cn=users,cn=accounts,dc=example,dc=com"
+        ldap = _FakeLDAP()
+        ldap.entries[alice] = {
+            "dn": alice, "uid": ["alice"],
+            "objectclass": ["top", "person", "posixaccount"], "ipasshpubkey": [],
+        }
+        fake_api = types.SimpleNamespace(
+            Object=types.SimpleNamespace(
+                user=types.SimpleNamespace(get_dn=lambda u: f"uid={u},cn=users,cn=accounts,dc=example,dc=com"),
+            )
+        )
+        show = srv_plugin.usersshkey_show()
+        show.api = fake_api
+        for owner, expect_synced in ((bob, False), (alice, True)):
+            entry = {
+                "cn": ["k"], "ipasshkeyowner": [owner],
+                "ipasshkeysyncipa": ["TRUE"], "ipasshkeyactivepubkey": [pub],
+            }
+            show.post_callback(ldap, f"cn=k,{alice}", entry, "alice", "k")
+            self.assertEqual(pub in ldap.entries[alice]["ipasshpubkey"], expect_synced, owner)
+
 
 if __name__ == "__main__":
     unittest.main()
