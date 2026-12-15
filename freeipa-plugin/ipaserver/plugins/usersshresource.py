@@ -1299,8 +1299,11 @@ class usersshresource_show(LDAPRetrieve):
     __doc__ = _("Display information about a user's SSH resource.")
 
     def post_callback(self, ldap, dn, entry_attrs, *keys, **options):
-        if _first_val(entry_attrs, "ipasshresourcedeploymethod") == "ipa":
-            parent_dn = self.api.Object.user.get_dn(keys[0])
+        parent_dn = self.api.Object.user.get_dn(keys[0])
+        if (
+            _first_val(entry_attrs, "ipasshresourcedeploymethod") == "ipa"
+            and _owned_by(entry_attrs, "ipasshresourceowner", parent_dn)
+        ):
             pubs_to_add: List[str] = []
             active_pub = _first_val(entry_attrs, "ipasshresourceactivepubkey")
             if active_pub:
@@ -1308,7 +1311,11 @@ class usersshresource_show(LDAPRetrieve):
             for kref in (entry_attrs.get("ipasshresourcekeyref") or []):
                 kdn = self.api.Object.usersshkey.get_dn(keys[0], kref)
                 try:
-                    kentry = ldap.get_entry(kdn, ["ipasshkeyactivepubkey", "ipasshkeypendingpubkey"])
+                    kentry = ldap.get_entry(
+                        kdn, ["ipasshkeyowner", "ipasshkeyactivepubkey", "ipasshkeypendingpubkey"]
+                    )
+                    if not _owned_by(kentry, "ipasshkeyowner", parent_dn):
+                        continue
                     for attr in ("ipasshkeyactivepubkey", "ipasshkeypendingpubkey"):
                         p = _first_val(kentry, attr)
                         if p:
@@ -1908,8 +1915,11 @@ class usersshkey_show(LDAPRetrieve):
     __doc__ = _("Display information about a reusable user SSH key.")
 
     def post_callback(self, ldap, dn, entry_attrs, *keys, **options):
-        if _is_truthy(_first_val(entry_attrs, "ipasshkeysyncipa", False)):
-            parent_dn = self.api.Object.user.get_dn(keys[0])
+        parent_dn = self.api.Object.user.get_dn(keys[0])
+        if (
+            _is_truthy(_first_val(entry_attrs, "ipasshkeysyncipa", False))
+            and _owned_by(entry_attrs, "ipasshkeyowner", parent_dn)
+        ):
             active_pub = _first_val(entry_attrs, "ipasshkeyactivepubkey")
             if active_pub:
                 _sync_user_ipasshpubkey(ldap, parent_dn, add_keys=[active_pub])
