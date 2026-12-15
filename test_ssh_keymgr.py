@@ -938,10 +938,20 @@ class TestSSHKeyMgr(unittest.TestCase):
             self.assertEqual(sorted(p.name for p in (home / ".ssh").iterdir()), ["authorized_keys"])
 
     def test_verify_ignores_user_ssh_config(self) -> None:
-        mgr = ssh_keymgr.KeyManager(self.base_dir)
-        res = {"hostname": "h.example", "user": "u"}
-        self.assertEqual(mgr._ssh_base_args(res, "/k", ignore_user_config=True)[:3], ["ssh", "-F", "/dev/null"])
-        self.assertNotIn("-F", mgr._ssh_base_args(res, "/k"))
+        self.assertEqual(self.run_cli("add", "vsrv", "--hostname", "v.example", "--no-passphrase",
+                                      "--extra-config", "ProxyCommand nc -X 5 p 1080 %h %p").returncode, 0)
+        self.assertEqual(self.run_cli("rotate", "vsrv", "--no-passphrase").returncode, 0)
+        seen: List[List[str]] = []
+
+        def fake_run_cmd(cmd, *, capture=True, check=True, input_text=None):
+            seen.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with mock.patch.object(ssh_keymgr, "run_cmd", side_effect=fake_run_cmd):
+            rc = ssh_keymgr.main(["--base-dir", str(self.base_dir), "verify", "vsrv"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(seen[0][:3], ["ssh", "-F", "/dev/null"])
+        self.assertIn("ProxyCommand nc -X 5 p 1080 %h %p", seen[0])
 
     def test_paths_with_spaces_are_quoted_in_ssh_config(self) -> None:
         base = Path(self.tmpdir.name) / "key mgr"
