@@ -790,6 +790,27 @@ class TestFreeIPAUserSSHResource(unittest.TestCase):
         self.assertIn(adm_pub, synced)
         self.assertIn(f'restrict,command="/usr/local/bin/run-backup" {bak_pub}', synced)
 
+    def test_sync_ignores_children_not_owned_by_parent(self) -> None:
+        pub, _ = _gen_pubkey(self.tmp, "planted", "ed25519")
+        alice = "uid=alice,cn=users,cn=accounts,dc=example,dc=com"
+        bob = "uid=bob,cn=users,cn=accounts,dc=example,dc=com"
+        ldap = _FakeLDAP()
+        for owner, name in ((alice, "mine"), (bob, "planted")):
+            dn = f"cn={name},{alice}"
+            ldap.entries[dn] = {
+                "dn": dn,
+                "cn": [name],
+                "ipasshresourceowner": [owner],
+                "ipasshresourcedeploymethod": ["ipa"],
+                "ipasshresourceactivepubkey": [pub],
+            }
+        # Only the entry owned by alice may count; the one planted by bob must be ignored.
+        needed = srv_plugin._collect_user_ipa_managed_pubkeys(
+            ldap, alice, exclude_dn=f"cn=mine,{alice}"
+        )
+        self.assertEqual(needed, set())
+        self.assertTrue(srv_plugin._collect_user_ipa_managed_pubkeys(ldap, alice))
+
 
 if __name__ == "__main__":
     unittest.main()
