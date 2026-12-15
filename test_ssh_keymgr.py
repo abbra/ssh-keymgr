@@ -937,6 +937,12 @@ class TestSSHKeyMgr(unittest.TestCase):
             self.assertEqual(auth.read_text(encoding="utf-8"), "keep-1\nkeep-2\n")
             self.assertEqual(sorted(p.name for p in (home / ".ssh").iterdir()), ["authorized_keys"])
 
+    def test_verify_ignores_user_ssh_config(self) -> None:
+        mgr = ssh_keymgr.KeyManager(self.base_dir)
+        res = {"hostname": "h.example", "user": "u"}
+        self.assertEqual(mgr._ssh_base_args(res, "/k", ignore_user_config=True)[:3], ["ssh", "-F", "/dev/null"])
+        self.assertNotIn("-F", mgr._ssh_base_args(res, "/k"))
+
 
 if __name__ == "__main__":
     unittest.main()
