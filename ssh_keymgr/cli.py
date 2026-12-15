@@ -2416,6 +2416,12 @@ class KeyManager:
         if not pending:
             raise KeyMgrError(f"Key '{kname}' has no pending rotation to roll back.")
 
+        ssh_resources = [r for r in affected_resources if data["resources"][r].get("deploy_method") == "ssh"]
+        if args.remove_remote:
+            for rname in ssh_resources:
+                print(f"Removing pending public key from '{rname}' using the active key...")
+                self._remove_remote_pubkey(data["resources"][rname], kname, pending, kobj["active_key"])
+
         pending_path = Path(pending["path"])
         pending_pub = Path(f"{pending_path}.pub")
         if args.delete_pending:
@@ -2437,6 +2443,12 @@ class KeyManager:
         self.save_inventory(data)
         self.write_ssh_config(data)
         print(f"Rolled back pending rotation for key '{kname}'. Active key remains {kobj['active_key']['path']}.")
+        if ssh_resources and not args.remove_remote:
+            print(
+                f"  Note: if you already ran 'deploy', the pending public key ({pending['fingerprint']}) is still in "
+                f"authorized_keys on: {', '.join(ssh_resources)}. Re-run with 'rollback --remove-remote' before this "
+                "step next time, or remove it manually."
+            )
 
     def cmd_pubkey(self, args: argparse.Namespace) -> None:
         data = self.load_inventory()
@@ -3461,6 +3473,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_rb.add_argument("name", help="Key name or resource name.")
     p_rb.add_argument("--key", help="Specific key name when resource has multiple keys.")
     p_rb.add_argument("--delete-pending", action="store_true", help="Delete pending key files instead of archiving.")
+    p_rb.add_argument(
+        "--remove-remote",
+        action="store_true",
+        help="Also remove the pending public key from remote ~/.ssh/authorized_keys (SSH hosts only; use if you ran 'deploy').",
+    )
 
     # pubkey
     p_pub = sub.add_parser("pubkey", help="Print the public key for a key or resource (pending if rotating, else active).")
