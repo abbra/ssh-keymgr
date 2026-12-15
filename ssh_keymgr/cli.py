@@ -2189,8 +2189,12 @@ class KeyManager:
         cmd = ["ssh"]
         if ignore_user_config:
             # Otherwise IdentityFile lines from ~/.ssh/config are tried too, and a
-            # rejected -i key could silently fall back to an old key.
+            # rejected -i key could silently fall back to an old key. The resource's own
+            # extra_config (ProxyCommand etc.) is replayed as -o; Host aliases and settings
+            # that live only in the user's ~/.ssh/config are not applied.
             cmd.extend(["-F", "/dev/null"])
+            for extra in res.get("extra_config", []):
+                cmd.extend(["-o", extra])
         if pkcs11_provider:
             cmd.extend(["-I", pkcs11_provider])
         if identity_file:
