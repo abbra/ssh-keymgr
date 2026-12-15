@@ -912,6 +912,31 @@ class TestSSHKeyMgr(unittest.TestCase):
         self.assertEqual(aud.returncode, 1)
         self.assertIn("without 'restrict' or 'no-port-forwarding'", aud.stdout)
 
+    def test_remote_remove_script_keeps_file_on_grep_error(self) -> None:
+        home = Path(self.tmpdir.name) / "home"
+        (home / ".ssh").mkdir(parents=True)
+        auth = home / ".ssh" / "authorized_keys"
+        auth.write_text("keep-1\nold-key\nkeep-2\n", encoding="utf-8")
+        env = dict(os.environ, HOME=str(home))
+
+        def run(line: str) -> subprocess.CompletedProcess:
+            return subprocess.run(
+                ["sh", "-c", ssh_keymgr.REMOTE_REMOVE_KEY_SCRIPT],
+                input=line + "\n", universal_newlines=True, env=env,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
+            )
+
+        self.assertEqual(run("old-key").returncode, 0)
+        self.assertEqual(auth.read_text(encoding="utf-8"), "keep-1\nkeep-2\n")
+        self.assertEqual(stat.S_IMODE(auth.stat().st_mode), 0o600)
+
+        if os.geteuid() != 0:  # root ignores file modes, so grep would not fail
+            auth.chmod(0)
+            self.assertNotEqual(run("keep-1").returncode, 0)
+            auth.chmod(0o600)
+            self.assertEqual(auth.read_text(encoding="utf-8"), "keep-1\nkeep-2\n")
+            self.assertEqual(sorted(p.name for p in (home / ".ssh").iterdir()), ["authorized_keys"])
+
 
 if __name__ == "__main__":
     unittest.main()

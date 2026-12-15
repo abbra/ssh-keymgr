@@ -311,6 +311,17 @@ def run_cmd(
         raise KeyMgrError(f"Command failed ({' '.join(cmd)}): {detail}") from exc
 
 
+# Remote script that drops the line read from stdin out of ~/.ssh/authorized_keys.
+# grep exit 1 (no line left) is fine; exit >= 2 is an error and must not replace the file.
+REMOTE_REMOVE_KEY_SCRIPT = (
+    "umask 077 && OLD=$(cat) && "
+    "TMP=$(mktemp ~/.ssh/authorized_keys.XXXXXX) && "
+    "{ grep -vxF \"$OLD\" ~/.ssh/authorized_keys > \"$TMP\"; rc=$?; "
+    "[ \"$rc\" -le 1 ] || { rm -f \"$TMP\"; exit 1; }; } && "
+    "mv \"$TMP\" ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys"
+)
+
+
 def supported_key_types() -> Set[str]:
     proc = run_cmd(["ssh", "-Q", "key-plain"], capture=True, check=False)
     if proc.returncode != 0:
@@ -2319,6 +2330,23 @@ class KeyManager:
             "Your existing active key is still intact."
         )
 
+    def _remove_remote_pubkey(
+        self,
+        res: Dict[str, Any],
+        kname: str,
+        key_rec: Dict[str, Any],
+        auth_rec: Dict[str, Any],
+    ) -> None:
+        """Remove `key_rec`'s authorized_keys line from the remote host, authenticating with `auth_rec`."""
+        line = format_authorized_key_line(read_public_key(Path(key_rec["path"])), get_key_restriction(res, kname))
+        cmd = self._ssh_base_args(
+            res,
+            auth_rec["path"],
+            profile=auth_rec.get("profile"),
+            pkcs11_provider=auth_rec.get("provider") if auth_rec.get("storage") == "pkcs11" else None,
+        ) + [REMOTE_REMOVE_KEY_SCRIPT]
+        run_cmd(cmd, capture=True, check=True, input_text=line + "\n")
+
     def cmd_finalize(self, args: argparse.Namespace) -> None:
         """Phase 3: Promote pending key to active and archive the old key."""
         data = self.load_inventory()
@@ -2335,22 +2363,13 @@ class KeyManager:
                 self.cmd_verify(argparse.Namespace(name=rname, key=kname, verify_cmd=None))
 
         if args.remove_remote_old and old_active:
-            old_pub = read_public_key(Path(old_active["path"]))
-            remote_script = (
-                "umask 077 && OLD=$(cat) && "
-                "TMP=$(mktemp ~/.ssh/authorized_keys.XXXXXX) && "
-                "grep -vxF \"$OLD\" ~/.ssh/authorized_keys > \"$TMP\" || true; "
-                "mv \"$TMP\" ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys"
-            )
             for rname in affected_resources:
                 res = data["resources"][rname]
                 if res.get("deploy_method") != "ssh":
                     print(f"Skipping --remove-remote-old on manual resource '{rname}'.")
                     continue
-                old_line = format_authorized_key_line(old_pub, get_key_restriction(res, kname))
-                cmd = self._ssh_base_args(res, pending["path"]) + [remote_script]
                 print(f"Removing old public key from '{rname}' using the new key...")
-                run_cmd(cmd, capture=True, check=True, input_text=old_line + "\n")
+                self._remove_remote_pubkey(res, kname, old_active, pending)
 
         if old_active:
             old_path = Path(old_active["path"])
