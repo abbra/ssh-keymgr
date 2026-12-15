@@ -262,6 +262,13 @@ def validate_config_value(label: str, value: str) -> str:
     return value
 
 
+def ssh_config_quote(value: str) -> str:
+    """Quote an ssh_config argument only when it contains whitespace or a double quote."""
+    if re.search(r'[\s"]', value):
+        return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    return value
+
+
 def ensure_private_dir(path: Path) -> None:
     path.mkdir(parents=True, exist_ok=True)
     os.chmod(path, 0o700)
@@ -1017,7 +1024,7 @@ class KeyManager:
             "# Managed by ssh-keymgr — DO NOT EDIT MANUALLY.",
             f"# Generated at {utc_now_iso()}",
             "# Include this file near the top of ~/.ssh/config:",
-            f"#   Include {self.ssh_config_path}",
+            f"#   Include {ssh_config_quote(str(self.ssh_config_path))}",
             "",
         ]
         keys_map = data.get("keys", {})
@@ -1061,16 +1068,16 @@ class KeyManager:
                     lines.append(
                         f"    # Rotation in progress for key '{kname}': new key tried first, old key as fallback"
                     )
-                    lines.append(f"    IdentityFile {pending['path']}")
+                    lines.append(f"    IdentityFile {ssh_config_quote(pending['path'])}")
                     if pending.get("cert", {}).get("cert_path"):
-                        lines.append(f"    CertificateFile {pending['cert']['cert_path']}")
+                        lines.append(f"    CertificateFile {ssh_config_quote(pending['cert']['cert_path'])}")
                 if active:
-                    lines.append(f"    IdentityFile {active['path']}")
+                    lines.append(f"    IdentityFile {ssh_config_quote(active['path'])}")
                     if active.get("cert", {}).get("cert_path"):
-                        lines.append(f"    CertificateFile {active['cert']['cert_path']}")
+                        lines.append(f"    CertificateFile {ssh_config_quote(active['cert']['cert_path'])}")
 
             for prov in pkcs11_providers:
-                lines.append(f"    PKCS11Provider {prov}")
+                lines.append(f"    PKCS11Provider {ssh_config_quote(prov)}")
             if uses_pq_hybrid:
                 lines.append("    PubkeyAcceptedAlgorithms +ssh-mldsa44-ed25519,ssh-mldsa44-ed25519-cert")
 
@@ -2962,7 +2969,7 @@ class KeyManager:
         self.load_inventory()  # Ensure ssh_config exists
         ssh_dir = Path(args.ssh_config).expanduser().parent
         user_cfg = Path(args.ssh_config).expanduser()
-        include_line = f"Include {self.ssh_config_path}"
+        include_line = f"Include {ssh_config_quote(str(self.ssh_config_path))}"
 
         ensure_private_dir(ssh_dir)
         existing = user_cfg.read_text(encoding="utf-8") if user_cfg.exists() else ""
