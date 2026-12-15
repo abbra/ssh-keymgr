@@ -698,6 +698,11 @@ def _key_is_ipa_synced(ldap: Any, parent_dn: Any, key_name: str, key_entry: Dict
     return False
 
 
+def _owned_by(entry: Dict[str, Any], owner_attr: str, parent_dn: Any) -> bool:
+    """True if the entry's owner attribute points at `parent_dn` (ignores planted look-alike children)."""
+    return str(_first_val(entry, owner_attr, "")).lower() == str(parent_dn).lower()
+
+
 def _collect_user_ipa_managed_pubkeys(
     ldap: Any,
     parent_dn: Any,
@@ -709,6 +714,7 @@ def _collect_user_ipa_managed_pubkeys(
     res_entries, _t1 = ldap.find_entries(
         filter="(objectclass=ipaUserSshResource)",
         attrs_list=[
+            "ipasshresourceowner",
             "ipasshresourcedeploymethod",
             "ipasshresourcekeyref",
             "ipasshresourceforcedcommand",
@@ -719,10 +725,12 @@ def _collect_user_ipa_managed_pubkeys(
         base_dn=parent_dn,
         scope=ldap.SCOPE_ONELEVEL,
     )
+    res_entries = [r for r in res_entries if _owned_by(r, "ipasshresourceowner", parent_dn)]
     key_entries, _t2 = ldap.find_entries(
         filter="(objectclass=ipaUserSshKey)",
         attrs_list=[
             "cn",
+            "ipasshkeyowner",
             "ipasshkeysyncipa",
             "ipasshkeyactivepubkey",
             "ipasshkeypendingpubkey",
@@ -730,6 +738,7 @@ def _collect_user_ipa_managed_pubkeys(
         base_dn=parent_dn,
         scope=ldap.SCOPE_ONELEVEL,
     )
+    key_entries = [k for k in key_entries if _owned_by(k, "ipasshkeyowner", parent_dn)]
     key_map = {str(_first_val(k, "cn", "")): k for k in key_entries}
 
     for res in res_entries:
