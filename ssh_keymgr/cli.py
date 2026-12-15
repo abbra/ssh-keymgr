@@ -2177,8 +2177,13 @@ class KeyManager:
         profile: Optional[str] = None,
         batch_mode: bool = True,
         pkcs11_provider: Optional[str] = None,
+        ignore_user_config: bool = False,
     ) -> List[str]:
         cmd = ["ssh"]
+        if ignore_user_config:
+            # Otherwise IdentityFile lines from ~/.ssh/config are tried too, and a
+            # rejected -i key could silently fall back to an old key.
+            cmd.extend(["-F", "/dev/null"])
         if pkcs11_provider:
             cmd.extend(["-I", pkcs11_provider])
         if identity_file:
@@ -2304,6 +2309,7 @@ class KeyManager:
             key_rec["path"],
             profile=key_rec.get("profile"),
             pkcs11_provider=key_rec.get("provider") if key_rec.get("storage") == "pkcs11" else None,
+            ignore_user_config=True,
         )
         if verify_cmd:
             cmd.extend(shlex.split(verify_cmd))
