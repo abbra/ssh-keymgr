@@ -5,6 +5,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import stat
 import subprocess
 import tempfile
@@ -961,7 +962,7 @@ class TestSSHKeyMgr(unittest.TestCase):
         )
         self.assertEqual(res.returncode, 0, res.stderr)
         cfg = (base / "ssh_config").read_text(encoding="utf-8")
-        self.assertRegex(cfg, r'(?m)^    IdentityFile "' + str(base).replace("\\", "\\\\") + r'/keys/sp_')
+        self.assertRegex(cfg, r'(?m)^    IdentityFile "' + re.escape(str(base)) + r'/keys/sp_[^"\n]*"$')
         self.assertIn(f'#   Include "{base}/ssh_config"', cfg)
 
 
