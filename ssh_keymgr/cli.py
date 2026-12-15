@@ -318,14 +318,16 @@ def run_cmd(
         raise KeyMgrError(f"Command failed ({' '.join(cmd)}): {detail}") from exc
 
 
-# Remote script that drops the line read from stdin out of ~/.ssh/authorized_keys.
-# grep exit 1 (no line left) is fine; exit >= 2 is an error and must not replace the file.
+# Remote script: reads a public key ("type base64 [comment]") from stdin and drops every
+# ~/.ssh/authorized_keys line carrying that key blob, whatever options it was deployed with.
+# A missing file is a no-op; an awk failure must not replace the file.
 REMOTE_REMOVE_KEY_SCRIPT = (
-    "umask 077 && OLD=$(cat) && "
+    "F=~/.ssh/authorized_keys; [ -f \"$F\" ] || exit 0; "
+    "umask 077 && KEY=$(cat) && "
     "TMP=$(mktemp ~/.ssh/authorized_keys.XXXXXX) && "
-    "{ grep -vxF \"$OLD\" ~/.ssh/authorized_keys > \"$TMP\"; rc=$?; "
-    "[ \"$rc\" -le 1 ] || { rm -f \"$TMP\"; exit 1; }; } && "
-    "mv \"$TMP\" ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys"
+    "{ awk -v k=\"$KEY\" 'BEGIN{split(k,a,\" \"); b=a[2]} "
+    "{for(i=1;i<=NF;i++) if($i==b) next} 1' \"$F\" > \"$TMP\" || { rm -f \"$TMP\"; exit 1; }; } && "
+    "mv \"$TMP\" \"$F\" && chmod 600 \"$F\""
 )
 
 
@@ -2350,12 +2352,11 @@ class KeyManager:
     def _remove_remote_pubkey(
         self,
         res: Dict[str, Any],
-        kname: str,
         key_rec: Dict[str, Any],
         auth_rec: Dict[str, Any],
     ) -> None:
-        """Remove `key_rec`'s authorized_keys line from the remote host, authenticating with `auth_rec`."""
-        line = format_authorized_key_line(read_public_key(Path(key_rec["path"])), get_key_restriction(res, kname))
+        """Remove every authorized_keys line of `key_rec`'s public key, authenticating with `auth_rec`."""
+        line = read_public_key(Path(key_rec["path"]))
         cmd = self._ssh_base_args(
             res,
             auth_rec["path"],
@@ -2386,7 +2387,7 @@ class KeyManager:
                     print(f"Skipping --remove-remote-old on manual resource '{rname}'.")
                     continue
                 print(f"Removing old public key from '{rname}' using the new key...")
-                self._remove_remote_pubkey(res, kname, old_active, pending)
+                self._remove_remote_pubkey(res, old_active, pending)
 
         if old_active:
             old_path = Path(old_active["path"])
@@ -2435,9 +2436,18 @@ class KeyManager:
 
         ssh_resources = [r for r in affected_resources if data["resources"][r].get("deploy_method") == "ssh"]
         if args.remove_remote:
-            for rname in ssh_resources:
-                print(f"Removing pending public key from '{rname}' using the active key...")
-                self._remove_remote_pubkey(data["resources"][rname], kname, pending, kobj["active_key"])
+            if pending["fingerprint"] == kobj["active_key"]["fingerprint"]:
+                print("Pending key is identical to the active key; leaving remote authorized_keys untouched.")
+            else:
+                auth_rec = kobj["active_key"]
+                if args.auth_key:
+                    auth_path = Path(args.auth_key).expanduser().resolve()
+                    if not auth_path.exists():
+                        raise KeyMgrError(f"Authentication key file not found: {auth_path}")
+                    auth_rec = {"path": str(auth_path)}
+                for rname in ssh_resources:
+                    print(f"Removing pending public key from '{rname}'...")
+                    self._remove_remote_pubkey(data["resources"][rname], pending, auth_rec)
 
         pending_path = Path(pending["path"])
         pending_pub = Path(f"{pending_path}.pub")
@@ -3490,6 +3500,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rb.add_argument("name", help="Key name or resource name.")
     p_rb.add_argument("--key", help="Specific key name when resource has multiple keys.")
     p_rb.add_argument("--delete-pending", action="store_true", help="Delete pending key files instead of archiving.")
+    p_rb.add_argument("--auth-key", help="With --remove-remote: private key to authenticate with instead of the active key.")
     p_rb.add_argument(
         "--remove-remote",
         action="store_true",
