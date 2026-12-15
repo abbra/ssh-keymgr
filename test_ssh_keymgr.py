@@ -943,6 +943,17 @@ class TestSSHKeyMgr(unittest.TestCase):
         self.assertEqual(mgr._ssh_base_args(res, "/k", ignore_user_config=True)[:3], ["ssh", "-F", "/dev/null"])
         self.assertNotIn("-F", mgr._ssh_base_args(res, "/k"))
 
+    def test_paths_with_spaces_are_quoted_in_ssh_config(self) -> None:
+        base = Path(self.tmpdir.name) / "key mgr"
+        res = subprocess.run(
+            [str(SCRIPT_PATH), "--base-dir", str(base), "add", "sp", "--hostname", "h.example", "--no-passphrase"],
+            universal_newlines=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        cfg = (base / "ssh_config").read_text(encoding="utf-8")
+        self.assertRegex(cfg, r'(?m)^    IdentityFile "' + str(base).replace("\\", "\\\\") + r'/keys/sp_')
+        self.assertIn(f'#   Include "{base}/ssh_config"', cfg)
+
 
 if __name__ == "__main__":
     unittest.main()
