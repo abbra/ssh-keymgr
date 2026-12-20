@@ -168,3 +168,65 @@ class sshca_rotate(MethodOverride):
         if "pubkey" in options:
             options["pubkey"] = _maybe_read_pubkey_file(options["pubkey"])
         return super().forward(*keys, **options)
+
+
+@register(override=True, no_fail=True)
+class idoverrideusersshresource_add(MethodOverride):
+    def forward(self, *keys, **options):
+        if "ipasshresourceactivepubkey" in options:
+            options["ipasshresourceactivepubkey"] = _maybe_read_pubkey_file(
+                options["ipasshresourceactivepubkey"]
+            )
+        return super().forward(*keys, **options)
+
+
+@register(override=True, no_fail=True)
+class idoverrideusersshresource_mod(MethodOverride):
+    def forward(self, *keys, **options):
+        for attr in ("ipasshresourceactivepubkey", "ipasshresourcependingpubkey"):
+            if attr in options:
+                options[attr] = _maybe_read_pubkey_file(options[attr])
+        return super().forward(*keys, **options)
+
+
+@register(override=True, no_fail=True)
+class idoverrideusersshresource_rotate(MethodOverride):
+    def forward(self, *keys, **options):
+        if "pubkey" in options:
+            options["pubkey"] = _maybe_read_pubkey_file(options["pubkey"])
+        return super().forward(*keys, **options)
+
+
+@register(override=True, no_fail=True)
+class idoverrideusersshkey_add(MethodOverride):
+    def forward(self, *keys, **options):
+        if "ipasshkeyactivepubkey" in options:
+            options["ipasshkeyactivepubkey"] = _resolve_key_input(
+                options["ipasshkeyactivepubkey"], options
+            )
+        return super().forward(*keys, **options)
+
+
+@register(override=True, no_fail=True)
+class idoverrideusersshkey_mod(MethodOverride):
+    def forward(self, *keys, **options):
+        for attr in ("ipasshkeyactivepubkey", "ipasshkeypendingpubkey"):
+            if attr in options:
+                options[attr] = _resolve_key_input(options[attr], options)
+        return super().forward(*keys, **options)
+
+
+@register(override=True, no_fail=True)
+class idoverrideusersshkey_rotate(MethodOverride):
+    def forward(self, *keys, **options):
+        if "pubkey" in options:
+            options["pubkey"] = _resolve_key_input(options["pubkey"], options)
+        return super().forward(*keys, **options)
+
+
+@register(override=True, no_fail=True)
+class idoverrideusersshkey_setcert(MethodOverride):
+    def forward(self, *keys, **options):
+        if "cert" in options:
+            options["cert"] = _maybe_read_pubkey_file(options["cert"])
+        return super().forward(*keys, **options)
