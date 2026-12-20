@@ -836,5 +836,121 @@ class TestFreeIPAUserSSHResource(unittest.TestCase):
             show.post_callback(ldap, f"cn=k,{alice}", entry, "alice", "k")
             self.assertNotIn(pub, ldap.entries[alice]["ipasshpubkey"], owner)
 
+    def test_idoverrideuser_sshkey_cert_and_resource_sync(self) -> None:
+        pub1, _ = _gen_pubkey(self.tmp, "ov_k1", "ed25519")
+        pub2, _ = _gen_pubkey(self.tmp, "ov_k2", "ed25519")
+        ca_pub, _ = _gen_pubkey(self.tmp, "ov_ca", "ed25519")
+        subprocess.run(
+            [
+                "ssh-keygen", "-s", str(self.tmp / "ov_ca"),
+                "-I", "buser_ov@b.test", "-n", "buser_ov", "-V", "+48h",
+                str(self.tmp / "ov_k2.pub"),
+            ],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        cert_txt = (self.tmp / "ov_k2-cert.pub").read_text(encoding="utf-8").strip()
+
+        view_dn = "cn=Default Trust View,cn=views,cn=accounts,dc=example,dc=com"
+        ov_dn = f"ipaanchoruuid=:SID:S-1-5-21-1-2-3-1004,{view_dn}"
+        key_dn = f"cn=ov-key1,{ov_dn}"
+        res_dn = f"cn=ov-hosts,{ov_dn}"
+        ca_dn = "cn=corp-ca,cn=sshcas,cn=etc,dc=example,dc=com"
+
+        ldap = _FakeLDAP()
+        ldap.entries[ov_dn] = {
+            "dn": ov_dn,
+            "ipaanchoruuid": [":SID:S-1-5-21-1-2-3-1004"],
+            "objectclass": ["top", "ipaOverrideAnchor", "ipaUserOverride"],
+            "ipasshpubkey": [],
+        }
+        ldap.entries[ca_dn] = {
+            "dn": ca_dn,
+            "cn": ["corp-ca"],
+            "ipasshcatype": ["user"],
+            "ipasshcaactivepubkey": [ca_pub],
+        }
+
+        fake_api = types.SimpleNamespace(
+            Object=types.SimpleNamespace(
+                idoverrideuser=types.SimpleNamespace(get_dn=lambda view, anchor: ov_dn),
+                idoverrideusersshkey=types.SimpleNamespace(get_dn=lambda view, anchor, name: f"cn={name},{ov_dn}"),
+                sshca=types.SimpleNamespace(get_dn=lambda name: f"cn={name},cn=sshcas,cn=etc,dc=example,dc=com"),
+            )
+        )
+        key_obj = types.SimpleNamespace(
+            backend=ldap,
+            parent_object="idoverrideuser",
+            default_attributes=srv_plugin.idoverrideusersshkey.default_attributes,
+            get_dn=lambda view, anchor, name: f"cn={name},{ov_dn}",
+        )
+        res_obj = types.SimpleNamespace(
+            backend=ldap,
+            parent_object="idoverrideuser",
+            _key_object_name="idoverrideusersshkey",
+            default_attributes=srv_plugin.idoverrideusersshresource.default_attributes,
+            get_dn=lambda view, anchor, name: f"cn={name},{ov_dn}",
+        )
+
+        # Add reusable key with --syncipa=True
+        k_entry = {
+            "dn": key_dn,
+            "cn": ["ov-key1"],
+            "ipasshkeyprofile": ["ed25519"],
+            "ipasshkeysyncipa": [True],
+            "ipasshkeystorage": ["file"],
+            "ipasshkeyactivepubkey": [pub1],
+        }
+        kadd = srv_plugin.idoverrideusersshkey_add()
+        kadd.obj = key_obj
+        kadd.api = fake_api
+        kadd.pre_callback(ldap, key_dn, k_entry, [], "Default Trust View", "buser@b.test", "ov-key1")
+        ldap.entries[key_dn] = k_entry
+        kadd.post_callback(ldap, key_dn, k_entry, "Default Trust View", "buser@b.test", "ov-key1")
+        self.assertEqual(ldap.entries[ov_dn]["ipasshpubkey"], [pub1])
+
+        # Rotate & finalize -> only pub2 in ipasshpubkey
+        krot = srv_plugin.idoverrideusersshkey_rotate()
+        krot.obj = key_obj
+        krot.api = fake_api
+        krot.execute("Default Trust View", "buser@b.test", "ov-key1", pubkey=pub2)
+        self.assertEqual(set(ldap.entries[ov_dn]["ipasshpubkey"]), {pub1, pub2})
+
+        kfin = srv_plugin.idoverrideusersshkey_finalize()
+        kfin.obj = key_obj
+        kfin.api = fake_api
+        kfin.execute("Default Trust View", "buser@b.test", "ov-key1")
+        self.assertEqual(ldap.entries[ov_dn]["ipasshpubkey"], [pub2])
+
+        # Attach user certificate
+        kcert = srv_plugin.idoverrideusersshkey_setcert()
+        kcert.obj = key_obj
+        kcert.api = fake_api
+        cert_out = kcert.execute("Default Trust View", "buser@b.test", "ov-key1", ca="corp-ca", cert=cert_txt)
+        self.assertEqual(cert_out["result"]["certprincipals"], ["buser_ov"])
+
+        # Add resource referencing ov-key1 and audit
+        r_entry = {
+            "dn": res_dn,
+            "cn": ["ov-hosts"],
+            "ipasshresourcehost": ["*.ipa.test"],
+            "ipasshresourcedeploymethod": ["ipa"],
+            "ipasshresourcekeyref": ["ov-key1"],
+        }
+        radd = srv_plugin.idoverrideusersshresource_add()
+        radd.obj = res_obj
+        radd.api = fake_api
+        radd.pre_callback(ldap, res_dn, r_entry, [], "Default Trust View", "buser@b.test", "ov-hosts")
+        ldap.entries[res_dn] = r_entry
+        radd.post_callback(ldap, res_dn, r_entry, "Default Trust View", "buser@b.test", "ov-hosts")
+
+        aud = srv_plugin.idoverrideusersshresource_audit()
+        aud.obj = res_obj
+        aud.api = fake_api
+        aud_out = aud.execute("Default Trust View", "buser@b.test", max_age_days=365, min_rsa_bits=3072)
+        self.assertEqual(aud_out["result"]["ov-hosts"], ["OK"])
+
+
 if __name__ == "__main__":
     unittest.main()

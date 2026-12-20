@@ -2462,3 +2462,227 @@ class usersshresource_presets(Command):
             "result": result,
             "summary": _("%(count)d predefined resource preset(s) available") % {"count": len(result)},
         }
+
+
+# ---------------------------------------------------------------------------
+# ID User Override SSH Keys, Certificates & Resources
+# ---------------------------------------------------------------------------
+
+@register()
+class idoverrideusersshkey(usersshkey):
+    """Per-ID-override reusable SSH public key and certificate lifecycle object."""
+
+    parent_object = "idoverrideuser"
+    object_name = _("ID override user SSH key")
+    object_name_plural = _("ID override user SSH keys")
+    label = _("ID Override User SSH Keys")
+    label_singular = _("ID Override User SSH Key")
+    managed_permissions = {
+        "System: Read ID Override User SSH Keys": {
+            "ipapermright": {"read", "search", "compare"},
+            "ipapermdefaultattr": {
+                "cn",
+                "description",
+                "objectclass",
+                "ipasshkeyowner",
+                "ipasshkeyprofile",
+                "ipasshkeysyncipa",
+                "ipasshkeystorage",
+                "ipasshkeypkcs11provider",
+                "ipasshkeypkcs11uri",
+                "ipasshkeyactivepubkey",
+                "ipasshkeyactivekeycreated",
+                "ipasshkeypendingpubkey",
+                "ipasshkeypendingkeycreated",
+                "ipasshkeyretiredkeyfp",
+                "ipasshkeycert",
+                "ipasshkeycertca",
+                "ipasshkeycertvalidbefore",
+            },
+            "default_privileges": {"User Administrators"},
+        },
+        "System: Manage ID Override User SSH Keys": {
+            "ipapermright": {"add", "delete", "write"},
+            "ipapermdefaultattr": {
+                "cn",
+                "description",
+                "objectclass",
+                "ipasshkeyowner",
+                "ipasshkeyprofile",
+                "ipasshkeysyncipa",
+                "ipasshkeystorage",
+                "ipasshkeypkcs11provider",
+                "ipasshkeypkcs11uri",
+                "ipasshkeyactivepubkey",
+                "ipasshkeyactivekeycreated",
+                "ipasshkeypendingpubkey",
+                "ipasshkeypendingkeycreated",
+                "ipasshkeyretiredkeyfp",
+                "ipasshkeycert",
+                "ipasshkeycertca",
+                "ipasshkeycertvalidbefore",
+            },
+            "default_privileges": {"User Administrators"},
+        },
+    }
+
+
+@register()
+class idoverrideusersshkey_add(usersshkey_add):
+    __doc__ = _("Add a reusable SSH public key under an ID user override.")
+
+
+@register()
+class idoverrideusersshkey_mod(usersshkey_mod):
+    __doc__ = _("Modify a reusable ID override user SSH key.")
+
+
+@register()
+class idoverrideusersshkey_del(usersshkey_del):
+    __doc__ = _("Delete a reusable ID override user SSH key.")
+
+
+@register()
+class idoverrideusersshkey_show(usersshkey_show):
+    __doc__ = _("Display information about a reusable ID override user SSH key.")
+
+
+@register()
+class idoverrideusersshkey_find(usersshkey_find):
+    __doc__ = _("Search for reusable SSH keys belonging to an ID user override.")
+
+
+@register()
+class idoverrideusersshkey_rotate(usersshkey_rotate):
+    __doc__ = _("Start zero-downtime dual-key rotation for an ID override user SSH key.")
+
+
+@register()
+class idoverrideusersshkey_finalize(usersshkey_finalize):
+    __doc__ = _("Finalize dual-key rotation for an ID override user SSH key.")
+
+
+@register()
+class idoverrideusersshkey_rollback(usersshkey_rollback):
+    __doc__ = _("Roll back pending key rotation for an ID override user SSH key.")
+
+
+@register()
+class idoverrideusersshkey_setcert(usersshkey_setcert):
+    __doc__ = _("Attach a signed OpenSSH user certificate to an ID override user SSH key.")
+
+
+@register()
+class idoverrideusersshresource(usersshresource):
+    """Per-ID-override SSH resource and public key lifecycle object."""
+
+    parent_object = "idoverrideuser"
+    _key_object_name = "idoverrideusersshkey"
+    object_name = _("ID override user SSH resource")
+    object_name_plural = _("ID override user SSH resources")
+    label = _("ID Override User SSH Resources")
+    label_singular = _("ID Override User SSH Resource")
+    managed_permissions = {
+        "System: Read ID Override User SSH Resources": {
+            "ipapermright": {"read", "search", "compare"},
+            "ipapermdefaultattr": {
+                "cn",
+                "description",
+                "objectclass",
+                "ipasshresourceowner",
+                "ipasshresourcepreset",
+                "ipasshresourcekeyref",
+                "ipasshresourceforcedcommand",
+                "ipasshresourcekeyoptions",
+                "ipasshresourcehost",
+                "ipasshresourceuser",
+                "ipasshresourceport",
+                "ipasshresourceproxyjump",
+                "ipasshresourceprofile",
+                "ipasshresourcedeploymethod",
+                "ipasshresourceactivepubkey",
+                "ipasshresourceactivekeycreated",
+                "ipasshresourcependingpubkey",
+                "ipasshresourcependingkeycreated",
+                "ipasshresourceretiredkeyfp",
+                "ipasshresourceextraconfig",
+            },
+            "default_privileges": {"User Administrators"},
+        },
+        "System: Manage ID Override User SSH Resources": {
+            "ipapermright": {"add", "delete", "write"},
+            "ipapermdefaultattr": {
+                "cn",
+                "description",
+                "objectclass",
+                "ipasshresourceowner",
+                "ipasshresourcepreset",
+                "ipasshresourcekeyref",
+                "ipasshresourceforcedcommand",
+                "ipasshresourcekeyoptions",
+                "ipasshresourcehost",
+                "ipasshresourceuser",
+                "ipasshresourceport",
+                "ipasshresourceproxyjump",
+                "ipasshresourceprofile",
+                "ipasshresourcedeploymethod",
+                "ipasshresourceactivepubkey",
+                "ipasshresourceactivekeycreated",
+                "ipasshresourcependingpubkey",
+                "ipasshresourcependingkeycreated",
+                "ipasshresourceretiredkeyfp",
+                "ipasshresourceextraconfig",
+            },
+            "default_privileges": {"User Administrators"},
+        },
+    }
+
+
+@register()
+class idoverrideusersshresource_add(usersshresource_add):
+    __doc__ = _("Add a new SSH resource under an ID user override.")
+
+
+@register()
+class idoverrideusersshresource_mod(usersshresource_mod):
+    __doc__ = _("Modify an ID override user SSH resource.")
+
+
+@register()
+class idoverrideusersshresource_del(usersshresource_del):
+    __doc__ = _("Delete an ID override user SSH resource.")
+
+
+@register()
+class idoverrideusersshresource_show(usersshresource_show):
+    __doc__ = _("Display information about an ID override user SSH resource.")
+
+
+@register()
+class idoverrideusersshresource_find(usersshresource_find):
+    __doc__ = _("Search for SSH resources belonging to an ID user override.")
+
+
+@register()
+class idoverrideusersshresource_rotate(usersshresource_rotate):
+    __doc__ = _("Start zero-downtime dual-key rotation for an ID override user SSH resource.")
+
+
+@register()
+class idoverrideusersshresource_finalize(usersshresource_finalize):
+    __doc__ = _("Finalize dual-key rotation for an ID override user SSH resource.")
+
+
+@register()
+class idoverrideusersshresource_rollback(usersshresource_rollback):
+    __doc__ = _("Roll back pending key rotation for an ID override user SSH resource.")
+
+
+@register()
+class idoverrideusersshresource_audit(usersshresource_audit):
+    __doc__ = _("Audit an ID override user's SSH resources against key strength and age policies.")
+
+
+@register()
+class idoverrideusersshresource_sshconfig(usersshresource_sshconfig):
+    __doc__ = _("Generate an OpenSSH client config snippet for an ID override user's SSH resources.")
