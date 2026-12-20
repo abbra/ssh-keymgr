@@ -47,6 +47,7 @@ def _install_baseldap_stubs() -> None:
         "LDAPQuery",
     ):
         setattr(baseldap_mod, cls_name, type(cls_name, (_Base,), {}))
+    baseldap_mod.entry_to_dict = lambda entry, **options: dict(entry)
 
     sys.modules["ipaserver"] = ipaserver_mod
     sys.modules["ipaserver.plugins"] = plugins_mod
@@ -811,7 +812,7 @@ class TestFreeIPAUserSSHResource(unittest.TestCase):
         self.assertEqual(needed, set())
         self.assertTrue(srv_plugin._collect_user_ipa_managed_pubkeys(ldap, alice))
 
-    def test_show_does_not_sync_foreign_owned_key(self) -> None:
+    def test_show_is_read_only_and_does_not_sync(self) -> None:
         pub, _ = _gen_pubkey(self.tmp, "foreign", "ed25519")
         alice = "uid=alice,cn=users,cn=accounts,dc=example,dc=com"
         bob = "uid=bob,cn=users,cn=accounts,dc=example,dc=com"
@@ -827,14 +828,13 @@ class TestFreeIPAUserSSHResource(unittest.TestCase):
         )
         show = srv_plugin.usersshkey_show()
         show.api = fake_api
-        for owner, expect_synced in ((bob, False), (alice, True)):
+        for owner in (bob, alice):
             entry = {
                 "cn": ["k"], "ipasshkeyowner": [owner],
                 "ipasshkeysyncipa": ["TRUE"], "ipasshkeyactivepubkey": [pub],
             }
             show.post_callback(ldap, f"cn=k,{alice}", entry, "alice", "k")
-            self.assertEqual(pub in ldap.entries[alice]["ipasshpubkey"], expect_synced, owner)
-
+            self.assertNotIn(pub, ldap.entries[alice]["ipasshpubkey"], owner)
 
 if __name__ == "__main__":
     unittest.main()
