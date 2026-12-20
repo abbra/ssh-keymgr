@@ -29,6 +29,7 @@ from ipaserver.plugins.baseldap import (
     LDAPRetrieve,
     LDAPSearch,
     LDAPUpdate,
+    entry_to_dict,
 )
 
 __doc__ = _("""
@@ -397,6 +398,41 @@ def _first_val(entry: Dict[str, Any], attr: str, default: Any = None) -> Any:
     return val if val is not None else default
 
 
+def _find_entries_or_empty(ldap: Any, **kwargs: Any) -> List[Any]:
+    """Wrap ldap.find_entries() and return [] when EmptyResult is raised."""
+    try:
+        entries, _truncated = ldap.find_entries(**kwargs)
+        return entries
+    except errors.EmptyResult:
+        return []
+
+
+def _entry_to_result(entry: Any, **options: Any) -> Dict[str, Any]:
+    """Convert LDAPEntry to dict for LDAPQuery commands returning output.standard_entry."""
+    if hasattr(entry, "dn"):
+        return entry_to_dict(entry, **options)
+    return dict(entry)
+
+
+def _get_api_object(api: Any, name: str) -> Any:
+    try:
+        return api.Object[name]
+    except TypeError:
+        return getattr(api.Object, name)
+
+
+def _parent_dn(cmd: Any, *parent_keys: Any) -> Any:
+    obj = getattr(cmd, "obj", None)
+    parent_name = getattr(obj, "parent_object", "user")
+    return _get_api_object(cmd.api, parent_name).get_dn(*parent_keys)
+
+
+def _key_dn(cmd: Any, *args: Any) -> Any:
+    obj = getattr(cmd, "obj", None)
+    key_obj_name = getattr(obj, "_key_object_name", "usersshkey")
+    return _get_api_object(cmd.api, key_obj_name).get_dn(*args)
+
+
 def _parse_timestamp(value: Any) -> Optional[dt.datetime]:
     if isinstance(value, dt.datetime):
         return value if value.tzinfo else value.replace(tzinfo=dt.timezone.utc)
@@ -683,7 +719,8 @@ def _key_is_ipa_synced(ldap: Any, parent_dn: Any, key_name: str, key_entry: Dict
     """Return True if a reusable key has syncipa=True or is referenced by any deploymethod=ipa resource."""
     if _is_truthy(_first_val(key_entry, "ipasshkeysyncipa", False)):
         return True
-    res_entries, _trunc = ldap.find_entries(
+    res_entries = _find_entries_or_empty(
+        ldap,
         filter="(objectclass=ipaUserSshResource)",
         attrs_list=["ipasshresourcedeploymethod", "ipasshresourcekeyref"],
         base_dn=parent_dn,
@@ -711,7 +748,8 @@ def _collect_user_ipa_managed_pubkeys(
 ) -> Set[str]:
     """Collect all active/pending pubkeys currently required in ipasshpubkey by user's IPA-synced entries."""
     needed: Set[str] = set()
-    res_entries, _t1 = ldap.find_entries(
+    res_entries = _find_entries_or_empty(
+        ldap,
         filter="(objectclass=ipaUserSshResource)",
         attrs_list=[
             "ipasshresourceowner",
@@ -726,7 +764,8 @@ def _collect_user_ipa_managed_pubkeys(
         scope=ldap.SCOPE_ONELEVEL,
     )
     res_entries = [r for r in res_entries if _owned_by(r, "ipasshresourceowner", parent_dn)]
-    key_entries, _t2 = ldap.find_entries(
+    key_entries = _find_entries_or_empty(
+        ldap,
         filter="(objectclass=ipaUserSshKey)",
         attrs_list=[
             "cn",
@@ -742,7 +781,8 @@ def _collect_user_ipa_managed_pubkeys(
     key_map = {str(_first_val(k, "cn", "")): k for k in key_entries}
 
     for res in res_entries:
-        if exclude_dn is not None and res.get("dn") == exclude_dn:
+        res_dn = getattr(res, "dn", None) or res.get("dn")
+        if exclude_dn is not None and res_dn == exclude_dn:
             continue
         if _first_val(res, "ipasshresourcedeploymethod") != "ipa":
             continue
@@ -760,7 +800,8 @@ def _collect_user_ipa_managed_pubkeys(
                     needed.add(format_resource_authorized_key(pub, res, key_name=kref))
 
     for kname, kentry in key_map.items():
-        if exclude_dn is not None and kentry.get("dn") == exclude_dn:
+        k_dn = getattr(kentry, "dn", None) or kentry.get("dn")
+        if exclude_dn is not None and k_dn == exclude_dn:
             continue
         if _is_truthy(_first_val(kentry, "ipasshkeysyncipa", False)):
             for attr in ("ipasshkeyactivepubkey", "ipasshkeypendingpubkey"):
@@ -795,11 +836,17 @@ def _sync_user_ipasshpubkey(
     except Exception:
         return
 
-    current = list(user_entry.get("ipasshpubkey") or [])
+    current = [
+        k.decode("utf-8") if isinstance(k, bytes) else k
+        for k in (user_entry.get("ipasshpubkey") or [])
+    ]
     changed = False
 
     if to_add:
-        ocs = list(user_entry.get("objectclass") or [])
+        ocs = [
+            oc.decode("utf-8") if isinstance(oc, bytes) else oc
+            for oc in (user_entry.get("objectclass") or [])
+        ]
         if ocs and not any(oc.lower() == "ipasshuser" for oc in ocs):
             ocs.append("ipaSshUser")
             user_entry["objectclass"] = ocs
@@ -818,7 +865,10 @@ def _sync_user_ipasshpubkey(
 
     if changed:
         user_entry["ipasshpubkey"] = current
-        ldap.update_entry(user_entry)
+        try:
+            ldap.update_entry(user_entry)
+        except errors.EmptyModlist:
+            pass
 
 
 def _annotate_entry(entry: Dict[str, Any]) -> None:
@@ -861,6 +911,7 @@ class usersshresource(LDAPObject):
     """Per-user SSH resource and public key lifecycle object."""
 
     parent_object = "user"
+    _key_object_name = "usersshkey"
     object_name = _("user SSH resource")
     object_name_plural = _("user SSH resources")
     object_class = ["ipaUserSshResource"]
@@ -1083,7 +1134,7 @@ class usersshresource_add(LDAPCreate):
     msg_summary = _('Added user SSH resource "%(value)s"')
 
     def pre_callback(self, ldap, dn, entry_attrs, attrs_list, *keys, **options):
-        parent_dn = self.api.Object.user.get_dn(keys[0])
+        parent_dn = _parent_dn(self, *keys[:-1])
         entry_attrs["ipasshresourceowner"] = parent_dn
 
         preset = resolve_preset(
@@ -1119,7 +1170,7 @@ class usersshresource_add(LDAPCreate):
         if isinstance(key_refs, str):
             key_refs = [key_refs]
         for kref in key_refs:
-            kdn = self.api.Object.usersshkey.get_dn(keys[0], kref)
+            kdn = _key_dn(self, *keys[:-1], kref)
             try:
                 kentry = ldap.get_entry(kdn, ["ipasshkeyprofile"])
             except Exception as exc:
@@ -1145,13 +1196,13 @@ class usersshresource_add(LDAPCreate):
 
     def post_callback(self, ldap, dn, entry_attrs, *keys, **options):
         if _first_val(entry_attrs, "ipasshresourcedeploymethod") == "ipa":
-            parent_dn = self.api.Object.user.get_dn(keys[0])
+            parent_dn = _parent_dn(self, *keys[:-1])
             pubs_to_add: List[str] = []
             active_pub = _first_val(entry_attrs, "ipasshresourceactivepubkey")
             if active_pub:
                 pubs_to_add.append(format_resource_authorized_key(active_pub, entry_attrs))
             for kref in (entry_attrs.get("ipasshresourcekeyref") or []):
-                kdn = self.api.Object.usersshkey.get_dn(keys[0], kref)
+                kdn = _key_dn(self, *keys[:-1], kref)
                 try:
                     kentry = ldap.get_entry(kdn, ["ipasshkeyactivepubkey", "ipasshkeypendingpubkey"])
                     for attr in ("ipasshkeyactivepubkey", "ipasshkeypendingpubkey"):
@@ -1203,7 +1254,7 @@ class usersshresource_mod(LDAPUpdate):
             if isinstance(key_refs, str):
                 key_refs = [key_refs]
             for kref in key_refs:
-                kdn = self.api.Object.usersshkey.get_dn(keys[0], kref)
+                kdn = _key_dn(self, *keys[:-1], kref)
                 try:
                     kentry = ldap.get_entry(kdn, ["ipasshkeyprofile"])
                 except Exception as exc:
@@ -1239,13 +1290,13 @@ class usersshresource_mod(LDAPUpdate):
 
     def post_callback(self, ldap, dn, entry_attrs, *keys, **options):
         if _first_val(entry_attrs, "ipasshresourcedeploymethod") == "ipa":
-            parent_dn = self.api.Object.user.get_dn(keys[0])
+            parent_dn = _parent_dn(self, *keys[:-1])
             pubs_to_add: List[str] = []
             active_pub = _first_val(entry_attrs, "ipasshresourceactivepubkey")
             if active_pub:
                 pubs_to_add.append(format_resource_authorized_key(active_pub, entry_attrs))
             for kref in (entry_attrs.get("ipasshresourcekeyref") or []):
-                kdn = self.api.Object.usersshkey.get_dn(keys[0], kref)
+                kdn = _key_dn(self, *keys[:-1], kref)
                 try:
                     kentry = ldap.get_entry(kdn, ["ipasshkeyactivepubkey", "ipasshkeypendingpubkey"])
                     for attr in ("ipasshkeyactivepubkey", "ipasshkeypendingpubkey"):
@@ -1281,7 +1332,7 @@ class usersshresource_del(LDAPDelete):
         except Exception:
             return dn
         if _first_val(existing, "ipasshresourcedeploymethod") == "ipa":
-            parent_dn = self.api.Object.user.get_dn(keys[0])
+            parent_dn = _parent_dn(self, *keys[:-1])
             to_remove = [
                 format_resource_authorized_key(p, existing)
                 for p in (
@@ -1299,32 +1350,6 @@ class usersshresource_show(LDAPRetrieve):
     __doc__ = _("Display information about a user's SSH resource.")
 
     def post_callback(self, ldap, dn, entry_attrs, *keys, **options):
-        parent_dn = self.api.Object.user.get_dn(keys[0])
-        if (
-            _first_val(entry_attrs, "ipasshresourcedeploymethod") == "ipa"
-            and _owned_by(entry_attrs, "ipasshresourceowner", parent_dn)
-        ):
-            pubs_to_add: List[str] = []
-            active_pub = _first_val(entry_attrs, "ipasshresourceactivepubkey")
-            if active_pub:
-                pubs_to_add.append(format_resource_authorized_key(active_pub, entry_attrs))
-            for kref in (entry_attrs.get("ipasshresourcekeyref") or []):
-                kdn = self.api.Object.usersshkey.get_dn(keys[0], kref)
-                try:
-                    kentry = ldap.get_entry(
-                        kdn, ["ipasshkeyowner", "ipasshkeyactivepubkey", "ipasshkeypendingpubkey"]
-                    )
-                    if not _owned_by(kentry, "ipasshkeyowner", parent_dn):
-                        continue
-                    for attr in ("ipasshkeyactivepubkey", "ipasshkeypendingpubkey"):
-                        p = _first_val(kentry, attr)
-                        if p:
-                            pubs_to_add.append(
-                                format_resource_authorized_key(p, entry_attrs, key_name=kref)
-                            )
-                except Exception:
-                    pass
-            _sync_user_ipasshpubkey(ldap, parent_dn, add_keys=pubs_to_add)
         _annotate_entry(entry_attrs)
         return dn
 
@@ -1397,7 +1422,7 @@ class usersshresource_rotate(LDAPQuery):
         ldap.update_entry(entry)
 
         if _first_val(entry, "ipasshresourcedeploymethod") == "ipa":
-            parent_dn = self.api.Object.user.get_dn(keys[0])
+            parent_dn = _parent_dn(self, *keys[:-1])
             _sync_user_ipasshpubkey(
                 ldap,
                 parent_dn,
@@ -1405,7 +1430,7 @@ class usersshresource_rotate(LDAPQuery):
             )
 
         _annotate_entry(entry)
-        return {"result": entry, "value": keys[-1]}
+        return {"result": _entry_to_result(entry, **options), "value": keys[-1]}
 
 
 @register()
@@ -1449,7 +1474,7 @@ class usersshresource_finalize(LDAPQuery):
         ldap.update_entry(entry)
 
         if _first_val(entry, "ipasshresourcedeploymethod") == "ipa":
-            parent_dn = self.api.Object.user.get_dn(keys[0])
+            parent_dn = _parent_dn(self, *keys[:-1])
             _sync_user_ipasshpubkey(
                 ldap,
                 parent_dn,
@@ -1458,7 +1483,7 @@ class usersshresource_finalize(LDAPQuery):
             )
 
         _annotate_entry(entry)
-        return {"result": entry, "value": keys[-1]}
+        return {"result": _entry_to_result(entry, **options), "value": keys[-1]}
 
 
 @register()
@@ -1484,7 +1509,7 @@ class usersshresource_rollback(LDAPQuery):
         ldap.update_entry(entry)
 
         if _first_val(entry, "ipasshresourcedeploymethod") == "ipa":
-            parent_dn = self.api.Object.user.get_dn(keys[0])
+            parent_dn = _parent_dn(self, *keys[:-1])
             _sync_user_ipasshpubkey(
                 ldap,
                 parent_dn,
@@ -1492,7 +1517,7 @@ class usersshresource_rollback(LDAPQuery):
             )
 
         _annotate_entry(entry)
-        return {"result": entry, "value": keys[-1]}
+        return {"result": _entry_to_result(entry, **options), "value": keys[-1]}
 
 
 @register()
@@ -1523,20 +1548,22 @@ class usersshresource_audit(LDAPQuery):
     )
 
     def get_args(self):
-        # Accept only the parent user primary key (uid)
-        for arg in self.api.Object[self.obj.parent_object].primary_key.clone():
-            yield arg
+        # Accept only the ancestor primary key(s) (e.g. uid, or idview + ipaanchoruuid)
+        for key in self.obj.get_ancestor_primary_keys():
+            yield key
 
     def execute(self, *keys, **options):
         ldap = self.obj.backend
-        parent_dn = self.api.Object.user.get_dn(keys[0])
-        entries, _truncated = ldap.find_entries(
+        parent_dn = _parent_dn(self, *keys)
+        entries = _find_entries_or_empty(
+            ldap,
             filter="(objectclass=ipaUserSshResource)",
             attrs_list=self.obj.default_attributes,
             base_dn=parent_dn,
             scope=ldap.SCOPE_ONELEVEL,
         )
-        key_list, _truncated_keys = ldap.find_entries(
+        key_list = _find_entries_or_empty(
+            ldap,
             filter="(objectclass=ipaUserSshKey)",
             attrs_list=usersshkey.default_attributes,
             base_dn=parent_dn,
@@ -1586,19 +1613,21 @@ class usersshresource_sshconfig(LDAPQuery):
     )
 
     def get_args(self):
-        for arg in self.api.Object[self.obj.parent_object].primary_key.clone():
-            yield arg
+        for key in self.obj.get_ancestor_primary_keys():
+            yield key
 
     def execute(self, *keys, **options):
         ldap = self.obj.backend
-        parent_dn = self.api.Object.user.get_dn(keys[0])
-        entries, _truncated = ldap.find_entries(
+        parent_dn = _parent_dn(self, *keys)
+        entries = _find_entries_or_empty(
+            ldap,
             filter="(objectclass=ipaUserSshResource)",
             attrs_list=self.obj.default_attributes,
             base_dn=parent_dn,
             scope=ldap.SCOPE_ONELEVEL,
         )
-        key_list, _truncated_keys = ldap.find_entries(
+        key_list = _find_entries_or_empty(
+            ldap,
             filter="(objectclass=ipaUserSshKey)",
             attrs_list=usersshkey.default_attributes,
             base_dn=parent_dn,
@@ -1739,7 +1768,6 @@ class usersshkey(LDAPObject):
             cli_name="syncipa",
             label=_("Sync to user ipasshpubkey (SSSD)"),
             default=False,
-            autofill=True,
         ),
         StrEnum(
             "ipasshkeystorage?",
@@ -1798,7 +1826,7 @@ class usersshkey_add(LDAPCreate):
     msg_summary = _('Added reusable user SSH key "%(value)s"')
 
     def pre_callback(self, ldap, dn, entry_attrs, attrs_list, *keys, **options):
-        parent_dn = self.api.Object.user.get_dn(keys[0])
+        parent_dn = _parent_dn(self, *keys[:-1])
         entry_attrs["ipasshkeyowner"] = parent_dn
         storage = _first_val(entry_attrs, "ipasshkeystorage", "file")
         if storage == "pkcs11" and not _first_val(entry_attrs, "ipasshkeypkcs11provider"):
@@ -1818,7 +1846,7 @@ class usersshkey_add(LDAPCreate):
 
     def post_callback(self, ldap, dn, entry_attrs, *keys, **options):
         if _is_truthy(_first_val(entry_attrs, "ipasshkeysyncipa", False)):
-            parent_dn = self.api.Object.user.get_dn(keys[0])
+            parent_dn = _parent_dn(self, *keys[:-1])
             active_pub = _first_val(entry_attrs, "ipasshkeyactivepubkey")
             if active_pub:
                 _sync_user_ipasshpubkey(ldap, parent_dn, add_keys=[active_pub])
@@ -1855,7 +1883,7 @@ class usersshkey_mod(LDAPUpdate):
 
     def post_callback(self, ldap, dn, entry_attrs, *keys, **options):
         if _is_truthy(_first_val(entry_attrs, "ipasshkeysyncipa", False)):
-            parent_dn = self.api.Object.user.get_dn(keys[0])
+            parent_dn = _parent_dn(self, *keys[:-1])
             active_pub = _first_val(entry_attrs, "ipasshkeyactivepubkey")
             if active_pub:
                 _sync_user_ipasshpubkey(ldap, parent_dn, add_keys=[active_pub])
@@ -1869,9 +1897,10 @@ class usersshkey_del(LDAPDelete):
     msg_summary = _('Deleted reusable user SSH key "%(value)s"')
 
     def pre_callback(self, ldap, dn, *keys, **options):
-        parent_dn = self.api.Object.user.get_dn(keys[0])
+        parent_dn = _parent_dn(self, *keys[:-1])
         # Prevent deleting a reusable key while resources still reference it
-        res_entries, _t = ldap.find_entries(
+        res_entries = _find_entries_or_empty(
+            ldap,
             filter="(objectclass=ipaUserSshResource)",
             attrs_list=["cn", "ipasshresourcekeyref"],
             base_dn=parent_dn,
@@ -1915,14 +1944,6 @@ class usersshkey_show(LDAPRetrieve):
     __doc__ = _("Display information about a reusable user SSH key.")
 
     def post_callback(self, ldap, dn, entry_attrs, *keys, **options):
-        parent_dn = self.api.Object.user.get_dn(keys[0])
-        if (
-            _is_truthy(_first_val(entry_attrs, "ipasshkeysyncipa", False))
-            and _owned_by(entry_attrs, "ipasshkeyowner", parent_dn)
-        ):
-            active_pub = _first_val(entry_attrs, "ipasshkeyactivepubkey")
-            if active_pub:
-                _sync_user_ipasshpubkey(ldap, parent_dn, add_keys=[active_pub])
         _annotate_key_entry(entry_attrs)
         return dn
 
@@ -1965,8 +1986,9 @@ class usersshkey_rotate(LDAPQuery):
 
         target_profile = options.get("profile") or _first_val(entry, "ipasshkeyprofile", "ed25519")
         # Ensure every resource referencing this reusable key supports target_profile
-        parent_dn = self.api.Object.user.get_dn(keys[0])
-        res_entries, _truncated_res = ldap.find_entries(
+        parent_dn = _parent_dn(self, *keys[:-1])
+        res_entries = _find_entries_or_empty(
+            ldap,
             filter="(objectclass=ipaUserSshResource)",
             attrs_list=["cn", "ipasshresourcepreset", "ipasshresourcehost", "ipasshresourcekeyref"],
             base_dn=parent_dn,
@@ -2001,7 +2023,7 @@ class usersshkey_rotate(LDAPQuery):
             _sync_user_ipasshpubkey(ldap, parent_dn, add_keys=[info["normalized"]])
 
         _annotate_key_entry(entry)
-        return {"result": entry, "value": keys[-1]}
+        return {"result": _entry_to_result(entry, **options), "value": keys[-1]}
 
 
 @register()
@@ -2041,7 +2063,7 @@ class usersshkey_finalize(LDAPQuery):
         ldap.update_entry(entry)
 
         if hasattr(self, "api") and self.api is not None:
-            parent_dn = self.api.Object.user.get_dn(keys[0])
+            parent_dn = _parent_dn(self, *keys[:-1])
             if _key_is_ipa_synced(ldap, parent_dn, keys[-1], entry):
                 _sync_user_ipasshpubkey(
                     ldap,
@@ -2051,7 +2073,7 @@ class usersshkey_finalize(LDAPQuery):
                 )
 
         _annotate_key_entry(entry)
-        return {"result": entry, "value": keys[-1]}
+        return {"result": _entry_to_result(entry, **options), "value": keys[-1]}
 
 
 @register()
@@ -2076,12 +2098,12 @@ class usersshkey_rollback(LDAPQuery):
         ldap.update_entry(entry)
 
         if hasattr(self, "api") and self.api is not None:
-            parent_dn = self.api.Object.user.get_dn(keys[0])
+            parent_dn = _parent_dn(self, *keys[:-1])
             if _key_is_ipa_synced(ldap, parent_dn, keys[-1], entry):
                 _sync_user_ipasshpubkey(ldap, parent_dn, remove_keys=[pending_pub])
 
         _annotate_key_entry(entry)
-        return {"result": entry, "value": keys[-1]}
+        return {"result": _entry_to_result(entry, **options), "value": keys[-1]}
 
 
 @register()
@@ -2123,7 +2145,7 @@ class usersshkey_setcert(LDAPQuery):
         _annotate_key_entry(entry)
         entry["certserial"] = [str(cinfo["serial"])]
         entry["certprincipals"] = cinfo["principals"]
-        return {"result": entry, "value": keys[-1]}
+        return {"result": _entry_to_result(entry, **options), "value": keys[-1]}
 
 
 # ---------------------------------------------------------------------------
@@ -2328,7 +2350,7 @@ class sshca_rotate(LDAPQuery):
         entry["ipasshcapendingpubkey"] = [info["normalized"]]
         ldap.update_entry(entry)
         _annotate_ca_entry(entry)
-        return {"result": entry, "value": keys[-1]}
+        return {"result": _entry_to_result(entry, **options), "value": keys[-1]}
 
 
 @register()
@@ -2360,7 +2382,7 @@ class sshca_finalize(LDAPQuery):
             entry["ipasshcaretiredkeyfp"] = retired
         ldap.update_entry(entry)
         _annotate_ca_entry(entry)
-        return {"result": entry, "value": keys[-1]}
+        return {"result": _entry_to_result(entry, **options), "value": keys[-1]}
 
 
 @register()
@@ -2378,7 +2400,7 @@ class sshca_rollback(LDAPQuery):
         entry["ipasshcapendingpubkey"] = []
         ldap.update_entry(entry)
         _annotate_ca_entry(entry)
-        return {"result": entry, "value": keys[-1]}
+        return {"result": _entry_to_result(entry, **options), "value": keys[-1]}
 
 
 @register()
