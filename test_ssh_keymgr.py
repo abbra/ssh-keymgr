@@ -976,7 +976,7 @@ class TestSSHKeyMgr(unittest.TestCase):
         run_cmd.assert_not_called()
 
     def test_paths_with_spaces_are_quoted_in_ssh_config(self) -> None:
-        base = Path(self.tmpdir.name) / "key mgr"
+        base = Path(self.tmpdir.name).resolve() / "key mgr"  # macOS tmp is a symlink; the CLI resolves it
         res = subprocess.run(
             [str(SCRIPT_PATH), "--base-dir", str(base), "add", "sp", "--hostname", "h.example", "--no-passphrase"],
             universal_newlines=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
